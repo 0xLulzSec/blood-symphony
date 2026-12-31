@@ -1,0 +1,18 @@
+Package {
+    name: "symphony-asr"
+    version: "0.1.0"
+    entry: "ta.main"
+    ffi: Ffi {
+        symbols: ["tb_*"]
+        linux: Link {
+            c_sources: ["metal_stub.c"]
+            include_dirs: ["."]
+            c_flags: ["-O2"]
+        }
+        macos: Link {
+            c_sources: ["metal_stub.c"]
+            include_dirs: ["."]
+            c_flags: ["-O2"]
+        }
+    }
+}
