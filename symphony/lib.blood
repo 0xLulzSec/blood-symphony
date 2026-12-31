@@ -1,0 +1,346 @@
+namespace symphony
+
+// Blood Symphony — pure Blood music synthesis.
+// No external dependencies, no FFI, no samples: every sample is
+// computed from oscillators, envelopes, filters and effects.
+
+pub enum Wave { Sine, Square, Saw, Triangle, Noise }
+
+pub struct Adsr {
+    pub attack: f64 = 0.01,
+    pub decay: f64 = 0.1,
+    pub sustain: f64 = 0.7,
+    pub release: f64 = 0.2,
+}
+
+pub struct Mix {
+    pub sample_rate: u64 = 44100,
+    pub left: Vec<f64> = [],
+    pub right: Vec<f64> = [],
+}
+
+pub fn mix_new(seconds: f64, sample_rate: u64) -> Mix {
+    let frames: u64 = (seconds * sample_rate.to_f64()).to_u64()
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    let i: u64 = 0
+    while i < frames {
+        left.push(0.0)
+        right.push(0.0)
+        i += 1
+    }
+    Mix { sample_rate, left: move left, right: move right }
+}
+
+pub fn mix_seconds(mix: Mix) -> f64 {
+    mix.left.len().to_f64() / mix.sample_rate.to_f64()
+}
+
+pub fn note_freq(midi: i64) -> f64 {
+    440.0 * std.f64.pow(2.0, (midi - 69).to_f64() / 12.0)
+}
+
+// "C4" -> 60, "F#3" -> 54, "Bb2" -> 46. Returns -1 when invalid.
+pub fn note_midi(name: str) -> i64 {
+    if name.len() < 2 { return -1 }
+    let base: i64 = match name[0..1] {
+        "C" => 0, "D" => 2, "E" => 4, "F" => 5, "G" => 7, "A" => 9, "B" => 11,
+        _ => return -1,
+    }
+    let idx: u64 = 1
+    let acc: i64 = 0
+    if name[idx..idx + 1] == "#" { acc = 1; idx += 1 }
+    else if name[idx..idx + 1] == "b" { acc = -1; idx += 1 }
+    if idx >= name.len() { return -1 }
+    let octave: i64 = (std.num.parse_u64(name[idx..name.len()].clone()) ?? 99).to_i64()
+    if octave > 9 { return -1 }
+    (octave + 1) * 12 + base + acc
+}
+
+pub fn scale(root: i64, mode: str) -> Vec<i64> {
+    let steps: Vec<i64> = match mode {
+        "minor" => [0, 2, 3, 5, 7, 8, 10, 12],
+        "pentatonic" => [0, 2, 4, 7, 9, 12],
+        "blues" => [0, 3, 5, 6, 7, 10, 12],
+        _ => [0, 2, 4, 5, 7, 9, 11, 12],
+    }
+    let out: Vec<i64> = []
+    for s in steps { out.push(root + s) }
+    move out
+}
+
+pub fn chord(root: i64, quality: str) -> Vec<i64> {
+    match quality {
+        "min" => [root, root + 3, root + 7],
+        "maj7" => [root, root + 4, root + 7, root + 11],
+        "min7" => [root, root + 3, root + 7, root + 10],
+        "dom7" => [root, root + 4, root + 7, root + 10],
+        "sus4" => [root, root + 5, root + 7],
+        "dim" => [root, root + 3, root + 6],
+        _ => [root, root + 4, root + 7],
+    }
+}
+
+pub fn adsr_at(env: Adsr, t: f64, dur: f64) -> f64 {
+    if t < 0.0 || t >= dur { return 0.0 }
+    let rel_start: f64 = dur - env.release
+    if env.release > 0.0 && t >= rel_start {
+        let k: f64 = 1.0 - (t - rel_start) / env.release
+        return env.sustain * k
+    }
+    if t < env.attack {
+        if env.attack <= 0.0 { return 1.0 }
+        return t / env.attack
+    }
+    if t < env.attack + env.decay {
+        if env.decay <= 0.0 { return env.sustain }
+        let k: f64 = (t - env.attack) / env.decay
+        return 1.0 - (1.0 - env.sustain) * k
+    }
+    env.sustain
+}
+
+priv fn osc(wave: Wave, phase: f64, noise_in: u64) -> (f64, u64) {
+    let p: f64 = phase - std.f64.floor(phase)
+    match wave {
+        .Sine => (std.f64.sin(6.283185307179586 * p), noise_in),
+        .Square => (if p < 0.5 { 0.8 } else { -0.8 }, noise_in),
+        .Saw => (2.0 * p - 1.0, noise_in),
+        .Triangle => (if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }, noise_in),
+        .Noise => {
+            let noise_state: u64 = noise_in.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let v: f64 = ((noise_state >> 33u64) % 2000000u64).to_f64() / 1000000.0 - 1.0
+            (v, noise_state)
+        }
+    }
+}
+
+// Add one synthesized tone. pan: -1 left .. 1 right.
+pub fn add_tone(mut mix: Mix, freq: f64, start: f64, dur: f64, vel: f64, wave: Wave, env: Adsr, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (dur * sr).to_u64()
+    let gl: f64 = vel * (1.0 - pan) * 0.5 + vel * 0.5
+    let gr: f64 = vel * (1.0 + pan) * 0.5 + vel * 0.5
+    let noise_state: u64 = 88172645463325252u64
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let s = osc(wave, freq * t, noise_state)
+        noise_state = s.1
+        let v: f64 = s.0 * adsr_at(env, t, dur)
+        mix.left[idx] = mix.left[idx] + v * gl
+        mix.right[idx] = mix.right[idx] + v * gr
+        i += 1
+    }
+}
+
+pub fn add_note(mut mix: Mix, midi: i64, start: f64, dur: f64, vel: f64, wave: Wave, env: Adsr, pan: f64) {
+    add_tone(mut mix, note_freq(midi), start, dur, vel, wave, env, pan)
+}
+
+pub fn add_chord(mut mix: Mix, root: i64, quality: str, start: f64, dur: f64, vel: f64, wave: Wave, env: Adsr) {
+    let notes: Vec<i64> = chord(root, quality)
+    let i: u64 = 0
+    for n in notes {
+        let pan: f64 = if notes.len() > 1 { i.to_f64() / (notes.len() - 1).to_f64() * 1.2 - 0.6 } else { 0.0 }
+        add_note(mut mix, n, start, dur, vel, wave, env.clone(), pan)
+        i += 1
+    }
+}
+
+// Drum synth: kick (pitch drop sine), snare (noise+tone), hat (short noise).
+pub fn add_drum(mut mix: Mix, kind: str, start: f64, vel: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let first: u64 = (start * sr).to_u64()
+    let dur: f64 = match kind { "kick" => 0.28, "snare" => 0.18, _ => 0.06 }
+    let count: u64 = (dur * sr).to_u64()
+    let noise_state: u64 = 1442695040888963407u64
+    let phase: f64 = 0.0
+    let hp_prev: f64 = 0.0
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let v: f64 = match kind {
+            "kick" => {
+                let f: f64 = 42.0 + 110.0 * std.f64.exp(-t * 28.0)
+                phase = phase + f / sr
+                std.f64.sin(6.283185307179586 * phase) * std.f64.exp(-t * 11.0)
+            }
+            "snare" => {
+                let s = osc(.Noise, 0.0, noise_state)
+                noise_state = s.1
+                (s.0 * 0.7 + std.f64.sin(6.283185307179586 * 190.0 * t) * 0.3) * std.f64.exp(-t * 22.0)
+            }
+            _ => {
+                let s = osc(.Noise, 0.0, noise_state)
+                noise_state = s.1
+                let hp: f64 = s.0 - hp_prev
+                hp_prev = s.0
+                hp * 0.6 * std.f64.exp(-t * 70.0)
+            }
+        }
+        mix.left[idx] = mix.left[idx] + v * vel
+        mix.right[idx] = mix.right[idx] + v * vel
+        i += 1
+    }
+}
+
+// One-pole filters over a mono buffer, in place.
+pub fn lowpass(mut buf: Vec<f64>, cutoff: f64, sample_rate: u64) {
+    let rc: f64 = 1.0 / (6.283185307179586 * cutoff)
+    let dt: f64 = 1.0 / sample_rate.to_f64()
+    let a: f64 = dt / (rc + dt)
+    let prev: f64 = 0.0
+    let i: u64 = 0
+    while i < buf.len() {
+        prev = prev + a * (buf[i] - prev)
+        buf[i] = prev
+        i += 1
+    }
+}
+
+pub fn highpass(mut buf: Vec<f64>, cutoff: f64, sample_rate: u64) {
+    let rc: f64 = 1.0 / (6.283185307179586 * cutoff)
+    let dt: f64 = 1.0 / sample_rate.to_f64()
+    let a: f64 = rc / (rc + dt)
+    let prev_in: f64 = 0.0
+    let prev_out: f64 = 0.0
+    let i: u64 = 0
+    while i < buf.len() {
+        let out: f64 = a * (prev_out + buf[i] - prev_in)
+        prev_in = buf[i]
+        prev_out = out
+        buf[i] = out
+        i += 1
+    }
+}
+
+pub fn delay(mut mix: Mix, time: f64, feedback: f64, wet: f64) {
+    let shift: u64 = (time * mix.sample_rate.to_f64()).to_u64()
+    if shift == 0 { return }
+    let i: u64 = shift
+    while i < mix.left.len() {
+        mix.left[i] = mix.left[i] + mix.left[i - shift] * feedback * wet
+        mix.right[i] = mix.right[i] + mix.right[i - shift] * feedback * wet
+        i += 1
+    }
+}
+
+// Simple Schroeder-style reverb: parallel feedback combs + allpass feel
+// via multi-tap echoes at incommensurate times.
+pub fn reverb(mut mix: Mix, wet: f64) {
+    let taps: Vec<f64> = [0.0297, 0.0371, 0.0411, 0.0437, 0.0613, 0.0897]
+    for tap in taps {
+        delay(mut mix, tap, 0.55, wet / taps.len().to_f64())
+    }
+}
+
+// Sequencer: pattern tokens separated by spaces, one 16th note per step.
+// "C4 . E4 G4" — "." rest, note names play, "x" drum hit (for drum tracks
+// use seq_drums). Returns seconds consumed.
+pub fn seq_notes(mut mix: Mix, pattern: str, bpm: f64, start: f64, vel: f64, wave: Wave, env: Adsr, pan: f64) -> f64 {
+    let step: f64 = 60.0 / bpm / 4.0
+    let tokens: Vec<str> = pattern.split(" ")
+    let i: u64 = 0
+    for tok in tokens {
+        if tok != "." && !tok.is_empty() {
+            let midi: i64 = note_midi(tok)
+            if midi >= 0 {
+                add_note(mut mix, midi, start + i.to_f64() * step, step * 1.9, vel, wave, env.clone(), pan)
+            }
+        }
+        i += 1
+    }
+    tokens.len().to_f64() * step
+}
+
+pub fn seq_drums(mut mix: Mix, pattern: str, bpm: f64, start: f64, kind: str, vel: f64) -> f64 {
+    let step: f64 = 60.0 / bpm / 4.0
+    let tokens: Vec<str> = pattern.split(" ")
+    let i: u64 = 0
+    for tok in tokens {
+        if tok == "x" {
+            add_drum(mut mix, kind, start + i.to_f64() * step, vel)
+        }
+        i += 1
+    }
+    tokens.len().to_f64() * step
+}
+
+pub fn peak(mix: Mix) -> f64 {
+    let p: f64 = 0.0
+    for v in mix.left { if std.f64.abs(v) > p { p = std.f64.abs(v) } }
+    for v in mix.right { if std.f64.abs(v) > p { p = std.f64.abs(v) } }
+    p
+}
+
+// Soft-clip normalize to -0.3 dBFS so renders never clip.
+pub fn normalize(mut mix: Mix) {
+    let p: f64 = peak(mix.clone())
+    if p <= 0.0 { return }
+    let g: f64 = 0.966 / p
+    if g >= 1.0 { return }
+    let i: u64 = 0
+    while i < mix.left.len() {
+        mix.left[i] = mix.left[i] * g
+        mix.right[i] = mix.right[i] * g
+        i += 1
+    }
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256u64).to_u8())
+    out.push(((v / 256u64) % 256u64).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256u64).to_u8())
+    out.push(((v / 256u64) % 256u64).to_u8())
+    out.push(((v / 65536u64) % 256u64).to_u8())
+    out.push(((v / 16777216u64) % 256u64).to_u8())
+}
+
+priv fn push_str(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+// 16-bit stereo PCM WAV.
+pub fn render_wav(mix: Mix) -> Vec<u8> {
+    let frames: u64 = mix.left.len()
+    let data_bytes: u64 = frames * 4u64
+    let out: Vec<u8> = []
+    push_str(mut out, "RIFF")
+    push_u32(mut out, 36u64 + data_bytes)
+    push_str(mut out, "WAVE")
+    push_str(mut out, "fmt ")
+    push_u32(mut out, 16u64)
+    push_u16(mut out, 1u64)
+    push_u16(mut out, 2u64)
+    push_u32(mut out, mix.sample_rate)
+    push_u32(mut out, mix.sample_rate * 4u64)
+    push_u16(mut out, 4u64)
+    push_u16(mut out, 16u64)
+    push_str(mut out, "data")
+    push_u32(mut out, data_bytes)
+    let i: u64 = 0
+    while i < frames {
+        for ch in [mix.left[i], mix.right[i]] {
+            let clamped: f64 = if ch > 1.0 { 1.0 } else if ch < -1.0 { -1.0 } else { ch }
+            let s: i64 = (clamped * 32767.0).to_i64()
+            let u: u64 = if s < 0 { (s + 65536).to_u64() } else { s.to_u64() }
+            push_u16(mut out, u)
+        }
+        i += 1
+    }
+    move out
+}
+
+pub fn write_wav(path: str, mix: Mix) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = render_wav(mix)
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { _ => () }
+}

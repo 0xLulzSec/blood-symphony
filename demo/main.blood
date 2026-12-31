@@ -1,0 +1,66 @@
+namespace demo
+
+// Blood Symphony demo song: Am – F – C – G, 8 bars at 112 BPM
+// (about 17 seconds). Melody, chords, bass and drums are all
+// synthesized in pure Blood — no samples, no external dependencies.
+//
+//   blood run demo.main            renders demo.wav
+//   blood run demo.main -- out.wav renders to a chosen path
+
+pub fn build_song() -> symphony.Mix {
+    let bpm: f64 = 112.0
+    let bar: f64 = 60.0 / bpm * 4.0
+    let mix = symphony.mix_new(bar * 8.0 + 1.5, 44100)
+    let pad = symphony.Adsr { attack: 0.08, decay: 0.3, sustain: 0.55, release: 0.5 }
+    let pluck = symphony.Adsr { attack: 0.005, decay: 0.18, sustain: 0.35, release: 0.25 }
+    let bass_env = symphony.Adsr { attack: 0.01, decay: 0.12, sustain: 0.6, release: 0.15 }
+
+    // Chord roots per bar: Am F C G, twice.
+    let roots: Vec<i64> = [57, 53, 48, 55, 57, 53, 48, 55]
+    let qualities: Vec<str> = ["min", "maj", "maj", "maj", "min", "maj", "maj", "maj"]
+    let bass_notes: Vec<str> = ["A1", "F1", "C2", "G1", "A1", "F1", "C2", "G1"]
+
+    let b: u64 = 0
+    while b < 8 {
+        let t: f64 = b.to_f64() * bar
+        // Pad chords, two half-note swells per bar.
+        symphony.add_chord(mut mix, roots[b], qualities[b].clone(), t, bar * 0.55, 0.16, .Triangle, pad.clone())
+        symphony.add_chord(mut mix, roots[b] + 12, qualities[b].clone(), t + bar * 0.5, bar * 0.55, 0.10, .Sine, pad.clone())
+        // Bass line: root eighth notes with octave hops.
+        let bn: str = bass_notes[b].clone()
+        symphony.seq_notes(mut mix, "${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} .", bpm, t, 0.42, .Saw, bass_env.clone(), 0.0)
+        // Drums: four-on-the-floor kick, backbeat snare, offbeat hats.
+        symphony.seq_drums(mut mix, "x . . . x . . . x . . . x . . .", bpm, t, "kick", 0.85)
+        symphony.seq_drums(mut mix, ". . . . x . . . . . . . x . . .", bpm, t, "snare", 0.55)
+        symphony.seq_drums(mut mix, ". . x . . . x . . . x . . . x x", bpm, t, "hat", 0.32)
+        b += 1
+    }
+
+    // Melody over the top (A minor pentatonic-ish, call and response).
+    symphony.seq_notes(mut mix, "A4 . C5 . E5 . D5 C5 . A4 . G4 . A4 . .", bpm, 0.0, 0.34, .Sine, pluck.clone(), -0.15)
+    symphony.seq_notes(mut mix, "F4 . A4 . C5 . A4 . G4 . E4 . F4 . . .", bpm, bar, 0.34, .Sine, pluck.clone(), -0.15)
+    symphony.seq_notes(mut mix, "E5 . D5 C5 D5 . E5 . G5 . E5 . D5 . . .", bpm, bar * 2.0, 0.34, .Sine, pluck.clone(), -0.15)
+    symphony.seq_notes(mut mix, "D5 . B4 . G4 . B4 . A4 . . . . . . .", bpm, bar * 3.0, 0.34, .Sine, pluck.clone(), -0.15)
+    symphony.seq_notes(mut mix, "A4 . C5 . E5 . G5 . A5 . G5 E5 D5 C5 .", bpm, bar * 4.0, 0.36, .Sine, pluck.clone(), 0.15)
+    symphony.seq_notes(mut mix, "F5 . E5 D5 C5 . A4 . C5 . D5 . E5 . .", bpm, bar * 5.0, 0.36, .Sine, pluck.clone(), 0.15)
+    symphony.seq_notes(mut mix, "E5 . G5 . A5 . G5 . E5 . D5 C5 D5 . .", bpm, bar * 6.0, 0.36, .Sine, pluck.clone(), 0.15)
+    symphony.seq_notes(mut mix, "E5 . D5 . C5 . B4 . A4 . . . . . . .", bpm, bar * 7.0, 0.36, .Sine, pluck.clone(), 0.0)
+
+    // Space: dotted-eighth delay + a touch of reverb, then normalize.
+    symphony.delay(mut mix, 60.0 / bpm * 0.75, 0.35, 0.22)
+    symphony.reverb(mut mix, 0.16)
+    symphony.normalize(mut mix)
+    move mix
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let path: str = if args.len() > 0 { args[0].clone() } else { "demo.wav" }
+        let mix = build_song()
+        let seconds: f64 = symphony.mix_seconds(mix.clone())
+        let peak: f64 = symphony.peak(mix.clone())
+        symphony.write_wav(path.clone(), mix)
+        std.sys.Stdio.eprintln("blood-symphony: wrote ${path} (${seconds}s, peak ${peak})")
+    }
+}

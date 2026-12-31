@@ -1,0 +1,7 @@
+Package {
+    name: "symphony"
+    version: "0.1.0"
+    ffi: Ffi {}
+    caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Stdio]
+}

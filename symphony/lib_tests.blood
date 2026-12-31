@@ -1,0 +1,53 @@
+namespace symphony
+
+test "note frequency and names" {
+    assert std.f64.abs(note_freq(69) - 440.0) < 0.001
+    assert std.f64.abs(note_freq(60) - 261.6256) < 0.01
+    assert note_midi("C4") == 60
+    assert note_midi("A4") == 69
+    assert note_midi("F#3") == 54
+    assert note_midi("Bb2") == 46
+    assert note_midi("X9") == -1
+    assert scale(60, "major").len() == 8
+    assert chord(57, "min").len() == 3
+}
+
+test "adsr envelope shape" {
+    let env = Adsr { attack: 0.1, decay: 0.1, sustain: 0.5, release: 0.2 }
+    assert adsr_at(env.clone(), 0.0, 1.0) == 0.0
+    assert std.f64.abs(adsr_at(env.clone(), 0.1, 1.0) - 1.0) < 0.001
+    assert std.f64.abs(adsr_at(env.clone(), 0.5, 1.0) - 0.5) < 0.001
+    assert adsr_at(env.clone(), 0.99, 1.0) < 0.05
+    assert adsr_at(env, 1.0, 1.0) == 0.0
+}
+
+test "wav header, duration, no clipping" {
+    let mix = mix_new(1.0, 44100)
+    add_note(mut mix, 69, 0.0, 0.9, 0.9, .Sine, Adsr {}, 0.0)
+    add_drum(mut mix, "kick", 0.0, 0.9)
+    normalize(mut mix)
+    assert peak(mix.clone()) <= 0.967
+    assert std.f64.abs(mix_seconds(mix.clone()) - 1.0) < 0.001
+    let wav: Vec<u8> = render_wav(mix)
+    assert wav.len() == 44 + 44100 * 4
+    assert wav[0] == 82u8
+    assert wav[8] == 87u8
+    assert wav[22] == 2u8
+    assert wav[34] == 16u8
+}
+
+test "sequencer and filters run" {
+    let mix = mix_new(2.0, 44100)
+    let used: f64 = seq_notes(mut mix, "C4 . E4 G4", 120.0, 0.0, 0.5, .Triangle, Adsr {}, 0.0)
+    assert std.f64.abs(used - 0.5) < 0.001
+    let used2: f64 = seq_drums(mut mix, "x . x .", 120.0, 0.0, "hat", 0.4)
+    assert std.f64.abs(used2 - 0.5) < 0.001
+    assert peak(mix.clone()) > 0.1
+    let buf: Vec<f64> = [1.0, -1.0, 1.0, -1.0]
+    lowpass(mut buf, 1000.0, 44100)
+    assert std.f64.abs(buf[3]) < 1.0
+    delay(mut mix, 0.25, 0.4, 0.3)
+    reverb(mut mix, 0.2)
+    normalize(mut mix)
+    assert peak(mix) <= 0.967
+}
