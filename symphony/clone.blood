@@ -217,16 +217,164 @@ priv fn median_f64(values: Vec<f64>) -> f64 {
     sorted[sorted.len() / 2]
 }
 
-// Full analysis: dominant note per frame, onsets from spectral/energy
-// flux, tempo from inter-onset intervals, chord root from chroma.
+priv fn autocorr_at(ac: Vec<f64>, lag: f64) -> f64 {
+    if lag < 0.0 { return 0.0 }
+    let at: u64 = lag.to_u64()
+    if at + 1 >= ac.len() { return 0.0 }
+    let frac: f64 = lag - at.to_f64()
+    ac[at] * (1.0 - frac) + ac[at + 1] * frac
+}
+
+// Tempo from an onset envelope (one value per hop): autocorrelation
+// with a comb score over lag multiples, which resolves the octave
+// ambiguity that a plain autocorrelation peak (or median inter-onset
+// interval) gets wrong — the true beat also correlates at 2x/3x/4x
+// its lag, while its double/half does not score as well across all
+// multiples. A weak log-tempo prior centred on 120 BPM breaks ties.
+// Searches 60..180 BPM in quarter-BPM steps with fractional-lag
+// interpolation, so the result is not quantised to whole hops.
+pub fn estimate_tempo(envelope: Vec<f64>, hop_s: f64) -> f64 {
+    if envelope.len() < 32 || hop_s <= 0.0 { return 120.0 }
+    let mean: f64 = 0.0
+    for v in envelope.clone() { mean = mean + v }
+    mean = mean / envelope.len().to_f64()
+    let centred: Vec<f64> = []
+    for v in envelope { centred.push(v - mean) }
+    // Longest lag needed: 4 multiples of the 60 BPM period.
+    let max_lag: u64 = (4.0 / hop_s).to_u64() + 2
+    let lags: u64 = if max_lag > centred.len() - 1 { centred.len() - 1 } else { max_lag }
+    let ac: Vec<f64> = []
+    let lag: u64 = 0
+    while lag <= lags {
+        let sum: f64 = 0.0
+        let i: u64 = 0
+        while i + lag < centred.len() {
+            sum = sum + centred[i] * centred[i + lag]
+            i += 1
+        }
+        ac.push(sum)
+        lag += 1
+    }
+    if ac.is_empty() || ac[0] <= 0.0 { return 120.0 }
+    let norm: f64 = ac[0]
+    let i: u64 = 0
+    while i < ac.len() { ac[i] = ac[i] / norm; i += 1 }
+    let best_bpm: f64 = 120.0
+    let best_score: f64 = -1000000.0
+    let bpm: f64 = 60.0
+    while bpm <= 180.0 {
+        let period: f64 = 60.0 / bpm / hop_s
+        let comb: f64 = autocorr_at(ac.clone(), period)
+            + 0.5 * autocorr_at(ac.clone(), period * 2.0)
+            + 0.33 * autocorr_at(ac.clone(), period * 3.0)
+            + 0.25 * autocorr_at(ac.clone(), period * 4.0)
+        let prior: f64 = std.f64.exp(-0.5
+            * std.f64.pow(std.f64.log2(bpm / 120.0) / 0.8, 2.0))
+        let score: f64 = comb * prior
+        if score > best_score { best_score = score; best_bpm = bpm }
+        bpm = bpm + 0.25
+    }
+    best_bpm
+}
+
+// Melody separation. Input is a flat salience matrix (frames x 29
+// candidates, MIDI 60..88) where each candidate already had the
+// energy explained by a stronger octave-below fundamental masked
+// out. Two ideas keep sustained chord tones from interleaving into
+// the melody: (1) novelty weighting — a candidate whose salience
+// just jumped (a plucked/struck melody onset) is boosted over one
+// that has been ringing flat (a pad chord tone); (2) a Viterbi path
+// over candidates + silence with a switch penalty, so the melody
+// line is continuous instead of flickering frame to frame.
+priv fn melody_path(salience: Vec<f64>, frames: u64) -> Vec<i64> {
+    let candidates: u64 = 29
+    let states: u64 = candidates + 1
+    let silence: u64 = candidates
+    if frames == 0 { return [] }
+    // Novelty-weighted log emission, flat frames x states.
+    let emit: Vec<f64> = []
+    let f: u64 = 0
+    while f < frames {
+        let back: u64 = if f >= 4 { f - 4 } else { 0 }
+        let c: u64 = 0
+        while c < candidates {
+            let sal: f64 = salience[f * candidates + c]
+            let prev: f64 = salience[back * candidates + c]
+            let rise: f64 = if sal > prev { sal - prev } else { 0.0 }
+            let boosted: f64 = sal * (1.0 + 3.0 * rise / (sal + prev + 0.000001))
+            emit.push(std.f64.ln(boosted + 0.0001))
+            c += 1
+        }
+        emit.push(-4.6)
+        f += 1
+    }
+    let dp: Vec<f64> = []
+    let s: u64 = 0
+    while s < states { dp.push(emit[s]); s += 1 }
+    let back_ptr: Vec<u64> = []
+    f = 0
+    while f < frames * states { back_ptr.push(0); f += 1 }
+    f = 1
+    while f < frames {
+        let next: Vec<f64> = []
+        let to: u64 = 0
+        while to < states {
+            let best: f64 = -1000000000.0
+            let best_from: u64 = silence
+            let from: u64 = 0
+            while from < states {
+                let cost: f64 = if from == to { 0.0 }
+                    else if from == silence || to == silence { 1.2 }
+                    else {
+                        2.0 + 0.06 * std.f64.abs(
+                            from.to_f64() - to.to_f64())
+                    }
+                let value: f64 = dp[from] - cost
+                if value > best { best = value; best_from = from }
+                from += 1
+            }
+            next.push(best + emit[f * states + to])
+            back_ptr[f * states + to] = best_from
+            to += 1
+        }
+        s = 0
+        while s < states { dp[s] = next[s]; s += 1 }
+        f += 1
+    }
+    let path: Vec<i64> = []
+    f = 0
+    while f < frames { path.push(-1); f += 1 }
+    let state: u64 = silence
+    let best: f64 = -1000000000.0
+    s = 0
+    while s < states {
+        if dp[s] > best { best = dp[s]; state = s }
+        s += 1
+    }
+    f = frames
+    while f > 0 {
+        f -= 1
+        path[f] = if state == silence { -1 } else { 60 + state.to_i64() }
+        state = back_ptr[f * states + state]
+    }
+    move path
+}
+
+// Full analysis: melody salience per frame (harmonic-masked,
+// novelty-weighted, Viterbi-smoothed), onsets from energy flux,
+// tempo from onset-envelope autocorrelation, chord root from chroma.
 pub fn analyze(wav: WavData) -> Analysis {
     let sr: u64 = wav.sample_rate
     let duration: f64 = wav.mono.len().to_f64() / sr.to_f64()
     let frame: u64 = 4096
     let hop: u64 = 1024
     let hop_s: f64 = hop.to_f64() / sr.to_f64()
-    let frame_notes: Vec<i64> = []
     let energies: Vec<f64> = []
+    // Flat melody salience matrix (frames x 29, MIDI 60..88) and the
+    // spectral-flux onset envelope, one entry per frame.
+    let salience: Vec<f64> = []
+    let spec_flux: Vec<f64> = []
+    let prev_mags: Vec<f64> = []
     let chroma: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let melody_src: Vec<f64> = wav.mono.clone()
     highpass(mut melody_src, 280.0, sr)
@@ -243,7 +391,33 @@ pub fn analyze(wav: WavData) -> Analysis {
         }
         energies.push(std.f64.sqrt(energy / frame.to_f64()))
         let mags: Vec<f64> = fft_magnitudes(slice)
-        frame_notes.push(dominant_midi(mags, sr, frame))
+        // Spectral flux: total positive magnitude change.
+        let flux: f64 = 0.0
+        if !prev_mags.is_empty() {
+            let bin: u64 = 0
+            while bin < mags.len() && bin < prev_mags.len() {
+                if mags[bin] > prev_mags[bin] {
+                    flux = flux + mags[bin] - prev_mags[bin]
+                }
+                bin += 1
+            }
+        }
+        spec_flux.push(flux)
+        prev_mags = mags.clone()
+        // Melody salience per candidate: fundamental + a little
+        // second harmonic, minus the part explained as the octave
+        // harmonic of a stronger note below (harmonic masking),
+        // biased upward so bass/chord roots do not win.
+        let cand: i64 = 60
+        while cand <= 88 {
+            let cf: f64 = note_freq(cand)
+            let score: f64 = mag_at(mags, cf, sr, frame)
+                + 0.1 * mag_at(mags, cf * 2.0, sr, frame)
+                - 0.15 * mag_at(mags, cf * 0.5, sr, frame)
+            let masked: f64 = if score < 0.0 { 0.0 } else { score }
+            salience.push(masked * (1.0 + (cand - 60).to_f64() * 0.04))
+            cand += 1
+        }
         // Chroma over the harmony range for chord-root detection.
         let midi: i64 = 33
         while midi <= 57 {
@@ -268,10 +442,35 @@ pub fn analyze(wav: WavData) -> Analysis {
         }
         f += 1
     }
-    // Tempo: median inter-onset interval folded into 70..160 BPM
-    // (onsets typically land on eighth notes, so double when slow).
+    // Tempo: autocorrelation of the onset envelope (spectral flux
+    // plus energy flux, each peak-normalised). Short clips fall
+    // back to the median inter-onset interval.
     let bpm: f64 = 120.0
-    if onsets.len() > 4 {
+    if energies.len() >= 64 {
+        let spec_max: f64 = 0.0
+        for v in spec_flux.clone() { if v > spec_max { spec_max = v } }
+        let energy_flux: Vec<f64> = []
+        let e_max: f64 = 0.0
+        let i: u64 = 0
+        while i < energies.len() {
+            let d: f64 = if i == 0 { 0.0 } else { energies[i] - energies[i - 1] }
+            let v: f64 = if d > 0.0 { d } else { 0.0 }
+            energy_flux.push(v)
+            if v > e_max { e_max = v }
+            i += 1
+        }
+        if spec_max > 0.0 || e_max > 0.0 {
+            let envelope: Vec<f64> = []
+            i = 0
+            while i < energies.len() {
+                let a: f64 = if spec_max > 0.0 { spec_flux[i] / spec_max } else { 0.0 }
+                let b: f64 = if e_max > 0.0 { energy_flux[i] / e_max } else { 0.0 }
+                envelope.push(a + b)
+                i += 1
+            }
+            bpm = estimate_tempo(envelope, hop_s)
+        }
+    } else if onsets.len() > 4 {
         let intervals: Vec<f64> = []
         let i: u64 = 1
         while i < onsets.len() {
@@ -299,39 +498,30 @@ pub fn analyze(wav: WavData) -> Analysis {
     let major_third: f64 = chroma[((root_pc + 4) % 12).to_u64()]
     let quality: str = if minor_third > major_third { "min" } else { "maj" }
 
-    // Mode-filter frame notes (window 5) to drop chord-tone flicker.
-    let smoothed: Vec<i64> = []
-    let fi: u64 = 0
-    while fi < frame_notes.len() {
-        let best_note: i64 = frame_notes[fi]
-        let best_count: u64 = 0
-        let a: u64 = if fi >= 2 { fi - 2 } else { 0 }
-        while a < frame_notes.len() && a <= fi + 2 {
-            let count: u64 = 0
-            let bidx: u64 = if fi >= 2 { fi - 2 } else { 0 }
-            while bidx < frame_notes.len() && bidx <= fi + 2 {
-                if frame_notes[bidx] == frame_notes[a] { count += 1 }
-                bidx += 1
-            }
-            if count > best_count { best_count = count; best_note = frame_notes[a] }
-            a += 1
-        }
-        smoothed.push(best_note)
-        fi += 1
-    }
+    // Melody line: novelty-weighted salience + Viterbi continuity
+    // (see melody_path), replacing per-frame argmax + mode filter.
+    let smoothed: Vec<i64> = melody_path(salience.clone(), energies.len())
 
     // Merge consecutive frames of the same note into events.
+    // Velocity follows the peak raw salience over the note.
     let events: Vec<NoteEvent> = []
     let idx: u64 = 0
     while idx < smoothed.len() {
         let midi: i64 = smoothed[idx]
         if midi < 0 { idx += 1; continue }
         let start_idx: u64 = idx
-        while idx < smoothed.len() && smoothed[idx] == midi { idx += 1 }
+        let peak_sal: f64 = 0.0
+        while idx < smoothed.len() && smoothed[idx] == midi {
+            let sal: f64 = salience[idx * 29 + (midi - 60).to_u64()]
+            if sal > peak_sal { peak_sal = sal }
+            idx += 1
+        }
         let dur: f64 = (idx - start_idx).to_f64() * hop_s
         if dur >= 0.07 {
+            let vel_raw: f64 = 0.3 + peak_sal * 2.5
+            let vel: f64 = if vel_raw > 0.95 { 0.95 } else { vel_raw }
             events.push(NoteEvent {
-                midi, start: start_idx.to_f64() * hop_s, dur, vel: 0.5,
+                midi, start: start_idx.to_f64() * hop_s, dur, vel,
             })
         }
     }
@@ -357,14 +547,13 @@ pub fn analyze(wav: WavData) -> Analysis {
     }
 }
 
-// Resynthesize the analysis: melody events, chord pad + bass on the
-// detected root, drums on the detected tempo grid.
+// Resynthesize the analysis: piano melody, chord pad + synth bass
+// on the detected root, drums on the detected tempo grid, chorus.
 pub fn resynthesize(analysis: Analysis, sample_rate: u64) -> Mix {
     let mix = mix_new(analysis.duration + 1.0, sample_rate)
     let bpm: f64 = analysis.bpm
     let bar: f64 = 60.0 / bpm * 4.0
     let pad = Adsr { attack: 0.08, decay: 0.3, sustain: 0.55, release: 0.5 }
-    let pluck = Adsr { attack: 0.005, decay: 0.18, sustain: 0.35, release: 0.25 }
     let root: i64 = 48 + analysis.root_pc
     let bars: u64 = (analysis.duration / bar).to_u64() + 1
     let b: u64 = 0
@@ -372,16 +561,17 @@ pub fn resynthesize(analysis: Analysis, sample_rate: u64) -> Mix {
         let t: f64 = b.to_f64() * bar
         add_chord(mut mix, root, analysis.quality.clone(), t, bar * 0.95, 0.13, .Triangle, pad.clone())
         let bn: str = note_name(root - 12)
-        seq_notes(mut mix, "${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} .",
-            bpm, t, 0.36, .Saw, pluck.clone(), 0.0)
+        seq_instrument(mut mix, "${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} .",
+            bpm, t, 0.5, "bass", 0.0)
         seq_drums(mut mix, "x . . . x . . . x . . . x . . .", bpm, t, "kick", 0.8)
         seq_drums(mut mix, ". . . . x . . . . . . . x . . .", bpm, t, "snare", 0.5)
         seq_drums(mut mix, ". . x . . . x . . . x . . . x .", bpm, t, "hat", 0.3)
         b += 1
     }
     for ev in analysis.events {
-        add_note(mut mix, ev.midi, ev.start, ev.dur * 1.15, 0.34, .Sine, pluck.clone(), 0.0)
+        add_piano(mut mix, ev.midi, ev.start, ev.dur * 1.15, ev.vel * 0.8, 0.0)
     }
+    chorus(mut mix, 0.6, 4.0, 0.25)
     delay(mut mix, 60.0 / bpm * 0.75, 0.35, 0.2)
     reverb(mut mix, 0.15)
     normalize(mut mix)

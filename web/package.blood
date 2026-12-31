@@ -1,0 +1,22 @@
+Package {
+    name: "web"
+    version: "0.1.0"
+    entry: "web.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "symphony", source: .Path { path: "../symphony" }, caps: [.Fs, .Stdio] },
+        Dep { name: "symphony-asr", source: .Path { path: "../symphony-asr" }, caps: [.Fs, .Stdio, .Env, .Scheduler], allow_ffi: true },
+        // Vena: Blood refuses a .Path dep to the sibling checkout
+        // ~/workspace/blood-framework ("declare both packages in a
+        // workspace at their common ancestor"; member paths outside
+        // the checkout and symlinked packages are both rejected, and
+        // that checkout has no commits to pin a file:// rev). So pin
+        // the same published Vena rev vena-crypto already uses.
+        // Switch to a .Path dep if blood-symphony and blood-framework
+        // ever share one workspace.
+        Dep { name: "vena", source: .Git { url: "https://github.com/0xLulzSec/vena.git", rev: "03704c8da38b223bce3252af735594554db4f32a", path: "vena" }, caps: [.Clock, .Fs, .Net], allow_ffi: true },
+        Dep { name: "vena_http", source: .Git { url: "https://github.com/0xLulzSec/vena.git", rev: "03704c8da38b223bce3252af735594554db4f32a", path: "vena-http" }, caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

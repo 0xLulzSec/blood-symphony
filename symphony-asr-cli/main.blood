@@ -1,0 +1,19 @@
+namespace ta
+
+// tinyasr-blood program root. The CLI itself (ta.cli) lives in the
+// symphony-asr library package so voice-music can depend on that
+// package for ta.transcribe_cpu; a package listed in another
+// member's deps may not provide std.sys.Host in its main, so the
+// root wiring lives here instead.
+//
+//   blood run ta.main -- transcribe MODEL.tzf FILE.wav --cpu --time
+
+pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
+    provide { std.sys.Host } {
+        provide { GpuSys } {
+            provide { std.tasks.PoolTasks } {
+                cli(std.os.args())?
+            }
+        }
+    }
+}

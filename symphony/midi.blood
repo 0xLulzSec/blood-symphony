@@ -1,0 +1,639 @@
+namespace symphony
+
+// Blood Symphony MIDI — Standard MIDI File import/export in pure
+// Blood. Writes format 0 (single merged track) and format 1
+// (conductor track with tempo + one track per part); reads both
+// (plus format 2 tracks), with running status, note-on velocity 0
+// as note-off, program changes, track names, sysex/meta skipping
+// and a full tempo map, so mid-song tempo changes land on the
+// right seconds. Times in NoteEvent are seconds; ticks only exist
+// inside the file. Channel 9 is drums when rendering.
+
+pub struct MidiTrack {
+    pub name: str = "",
+    pub channel: u64 = 0,
+    pub program: i64 = -1,
+    pub events: Vec<NoteEvent> = [],
+}
+
+pub struct MidiSong {
+    pub format: u64 = 1,
+    pub bpm: f64 = 120.0,
+    pub ppq: u64 = 480,
+    pub tracks: Vec<MidiTrack> = [],
+}
+
+priv struct RawMidiEvent {
+    tick: u64 = 0,
+    on: bool = true,
+    midi: i64 = 60,
+    vel: u64 = 64,
+    channel: u64 = 0,
+}
+
+priv struct TempoPoint {
+    tick: u64 = 0,
+    usec: u64 = 500000,
+}
+
+priv struct ActiveNote {
+    tick: u64 = 0,
+    midi: i64 = 60,
+    vel: u64 = 64,
+    channel: u64 = 0,
+    track: u64 = 0,
+}
+
+priv struct DecodedNote {
+    track: u64 = 0,
+    channel: u64 = 0,
+    midi: i64 = 60,
+    vel: u64 = 64,
+    start_tick: u64 = 0,
+    end_tick: u64 = 0,
+}
+
+priv fn midi_push_be16(mut out: Vec<u8>, v: u64) {
+    out.push(((v / 256u64) % 256u64).to_u8())
+    out.push((v % 256u64).to_u8())
+}
+
+priv fn midi_push_be32(mut out: Vec<u8>, v: u64) {
+    out.push(((v / 16777216u64) % 256u64).to_u8())
+    out.push(((v / 65536u64) % 256u64).to_u8())
+    out.push(((v / 256u64) % 256u64).to_u8())
+    out.push((v % 256u64).to_u8())
+}
+
+priv fn midi_push_tag(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+// Variable-length quantity: 7 bits per byte, high bit = continue.
+priv fn midi_push_vlq(mut out: Vec<u8>, v: u64) {
+    if v == 0 { out.push(0u8); return }
+    let groups: Vec<u64> = []
+    let rest: u64 = v
+    while rest > 0 {
+        groups.push(rest % 128u64)
+        rest = rest / 128u64
+    }
+    let i: u64 = groups.len()
+    while i > 0 {
+        i -= 1
+        let byte: u64 = groups[i] + if i > 0 { 128u64 } else { 0u64 }
+        out.push(byte.to_u8())
+    }
+}
+
+priv fn midi_velocity(vel: f64) -> u64 {
+    if vel <= 0.0 { return 1 }
+    if vel > 1.0 {
+        if vel >= 127.0 { return 127 }
+        return (vel + 0.5).to_u64()
+    }
+    let v: u64 = (vel * 127.0 + 0.5).to_u64()
+    if v < 1 { 1 } else if v > 127 { 127 } else { v }
+}
+
+priv fn sort_raw_events(mut events: Vec<RawMidiEvent>) {
+    let i: u64 = 1
+    while i < events.len() {
+        let v = events[i].clone()
+        let j: u64 = i
+        while j > 0 {
+            let prev = events[j - 1].clone()
+            // Earlier tick first; at the same tick, note-off before
+            // note-on so retriggered notes are not cut short.
+            let after: bool = prev.tick > v.tick
+                || (prev.tick == v.tick && prev.on && !v.on)
+            if !after { break }
+            events[j] = prev
+            j -= 1
+        }
+        events[j] = v
+        i += 1
+    }
+}
+
+priv fn events_to_raw(events: Vec<NoteEvent>, channel: u64, bpm: f64, ppq: u64) -> Vec<RawMidiEvent> {
+    let raw: Vec<RawMidiEvent> = []
+    let ticks_per_sec: f64 = bpm / 60.0 * ppq.to_f64()
+    for ev in events {
+        if ev.midi < 0 || ev.midi > 127 { continue }
+        let start: f64 = if ev.start < 0.0 { 0.0 } else { ev.start }
+        let on_tick: u64 = (start * ticks_per_sec + 0.5).to_u64()
+        let dur_ticks: u64 = (ev.dur * ticks_per_sec + 0.5).to_u64()
+        raw.push(RawMidiEvent {
+            tick: on_tick, on: true, midi: ev.midi,
+            vel: midi_velocity(ev.vel), channel,
+        })
+        raw.push(RawMidiEvent {
+            tick: on_tick + if dur_ticks < 1 { 1 } else { dur_ticks },
+            on: false, midi: ev.midi, vel: 64, channel,
+        })
+    }
+    move raw
+}
+
+// One MTrk chunk. tempo_usec > 0 writes a tempo meta event at tick
+// 0; prog_ch/prog_num are parallel program-change lists.
+priv fn encode_track(name: str, tempo_usec: u64, prog_ch: Vec<u64>, prog_num: Vec<i64>, raw_in: Vec<RawMidiEvent>) -> Vec<u8> {
+    let raw: Vec<RawMidiEvent> = raw_in.clone()
+    sort_raw_events(mut raw)
+    let body: Vec<u8> = []
+    if !name.is_empty() {
+        midi_push_vlq(mut body, 0)
+        body.push(255u8)
+        body.push(3u8)
+        let name_bytes: Vec<u8> = std.bytes.of_str(name)
+        midi_push_vlq(mut body, name_bytes.len())
+        for b in name_bytes { body.push(b) }
+    }
+    if tempo_usec > 0 {
+        midi_push_vlq(mut body, 0)
+        body.push(255u8)
+        body.push(81u8)
+        midi_push_vlq(mut body, 3)
+        body.push(((tempo_usec / 65536u64) % 256u64).to_u8())
+        body.push(((tempo_usec / 256u64) % 256u64).to_u8())
+        body.push((tempo_usec % 256u64).to_u8())
+        // 4/4 time signature.
+        midi_push_vlq(mut body, 0)
+        body.push(255u8)
+        body.push(88u8)
+        midi_push_vlq(mut body, 4)
+        body.push(4u8)
+        body.push(2u8)
+        body.push(24u8)
+        body.push(8u8)
+    }
+    let p: u64 = 0
+    while p < prog_ch.len() {
+        if prog_num[p] >= 0 && prog_num[p] <= 127 {
+            midi_push_vlq(mut body, 0)
+            body.push((192u64 + prog_ch[p] % 16u64).to_u8())
+            body.push(prog_num[p].to_u64().to_u8())
+        }
+        p += 1
+    }
+    let last_tick: u64 = 0
+    for ev in raw {
+        midi_push_vlq(mut body, ev.tick - last_tick)
+        last_tick = ev.tick
+        let status: u64 = (if ev.on { 144u64 } else { 128u64 }) + ev.channel % 16u64
+        body.push(status.to_u8())
+        body.push(ev.midi.to_u64().to_u8())
+        body.push(ev.vel.to_u8())
+    }
+    midi_push_vlq(mut body, 0)
+    body.push(255u8)
+    body.push(47u8)
+    midi_push_vlq(mut body, 0)
+    let out: Vec<u8> = []
+    midi_push_tag(mut out, "MTrk")
+    midi_push_be32(mut out, body.len())
+    for b in body { out.push(b) }
+    move out
+}
+
+// Encode a song as a Standard MIDI File. format 0 merges every
+// track into one (channels preserved); anything else writes format
+// 1 with a conductor track carrying the tempo.
+pub fn midi_encode(song: MidiSong) -> Vec<u8> {
+    let ppq: u64 = if song.ppq == 0 { 480 } else { song.ppq }
+    let bpm: f64 = if song.bpm <= 0.0 { 120.0 } else { song.bpm }
+    let tempo_usec: u64 = (60000000.0 / bpm + 0.5).to_u64()
+    let out: Vec<u8> = []
+    midi_push_tag(mut out, "MThd")
+    midi_push_be32(mut out, 6)
+    if song.format == 0 {
+        midi_push_be16(mut out, 0)
+        midi_push_be16(mut out, 1)
+        midi_push_be16(mut out, ppq)
+        let raw: Vec<RawMidiEvent> = []
+        let prog_ch: Vec<u64> = []
+        let prog_num: Vec<i64> = []
+        let name: str = ""
+        for track in song.tracks.clone() {
+            if name.is_empty() && !track.name.is_empty() { name = track.name.clone() }
+            if track.program >= 0 {
+                prog_ch.push(track.channel)
+                prog_num.push(track.program)
+            }
+            for ev in events_to_raw(track.events.clone(), track.channel, bpm, ppq) {
+                raw.push(ev.clone())
+            }
+        }
+        for b in encode_track(name, tempo_usec, prog_ch, prog_num, raw) { out.push(b) }
+    } else {
+        midi_push_be16(mut out, 1)
+        midi_push_be16(mut out, song.tracks.len() + 1)
+        midi_push_be16(mut out, ppq)
+        for b in encode_track("", tempo_usec, [], [], []) { out.push(b) }
+        for track in song.tracks.clone() {
+            let raw: Vec<RawMidiEvent> = events_to_raw(track.events.clone(), track.channel, bpm, ppq)
+            for b in encode_track(track.name.clone(), 0,
+                [track.channel], [track.program], raw) { out.push(b) }
+        }
+    }
+    move out
+}
+
+// Sequencer pattern ("A4 . C5 -", "-" sustains) to note events.
+pub fn pattern_to_events(pattern: str, bpm: f64, start: f64, vel: f64) -> Vec<NoteEvent> {
+    let step: f64 = 60.0 / bpm / 4.0
+    let tokens: Vec<str> = pattern.split(" ")
+    let events: Vec<NoteEvent> = []
+    let i: u64 = 0
+    for tok in tokens {
+        if tok == "-" {
+            if !events.is_empty() {
+                let last: u64 = events.len() - 1
+                let ev = events[last].clone()
+                events[last] = NoteEvent {
+                    midi: ev.midi, start: ev.start,
+                    dur: ev.dur + step, vel: ev.vel,
+                }
+            }
+        } else if tok != "." && !tok.is_empty() {
+            let midi: i64 = note_midi(tok)
+            if midi >= 0 {
+                events.push(NoteEvent {
+                    midi, start: start + i.to_f64() * step,
+                    dur: step * 0.92, vel,
+                })
+            }
+        }
+        i += 1
+    }
+    move events
+}
+
+// Convenience: one piano track, format 1.
+pub fn events_to_midi(events: Vec<NoteEvent>, bpm: f64) -> Vec<u8> {
+    let track = MidiTrack { name: "melody", channel: 0, program: 0, events: events.clone() }
+    midi_encode(MidiSong { format: 1, bpm, ppq: 480, tracks: [track] })
+}
+
+pub fn pattern_to_midi(pattern: str, bpm: f64, vel: f64) -> Vec<u8> {
+    events_to_midi(pattern_to_events(pattern, bpm, 0.0, vel), bpm)
+}
+
+pub fn write_midi(path: str, song: MidiSong) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = midi_encode(song)
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { _ => () }
+}
+
+priv fn be16_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() * 256u64 + b[at + 1].to_u64()
+}
+
+priv fn be32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() * 16777216u64 + b[at + 1].to_u64() * 65536u64
+        + b[at + 2].to_u64() * 256u64 + b[at + 3].to_u64()
+}
+
+priv fn midi_tag_at(b: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > b.len() { return false }
+    let t: Vec<u8> = std.bytes.of_str(tag)
+    b[at] == t[0] && b[at + 1] == t[1] && b[at + 2] == t[2] && b[at + 3] == t[3]
+}
+
+// Read a VLQ at pos; returns (value, new_pos).
+priv fn read_vlq(b: [u8], pos_in: u64, end: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let pos: u64 = pos_in
+    let guard: u64 = 0
+    while pos < end && guard < 5 {
+        let byte: u64 = b[pos].to_u64()
+        pos += 1
+        guard += 1
+        value = value * 128u64 + byte % 128u64
+        if byte < 128u64 { break }
+    }
+    (value, pos)
+}
+
+priv fn tick_to_seconds(tick: u64, tempos: Vec<TempoPoint>, ppq: u64) -> f64 {
+    let seconds: f64 = 0.0
+    let prev_tick: u64 = 0
+    let usec: u64 = 500000
+    for point in tempos {
+        if point.tick > tick { break }
+        seconds = seconds + (point.tick - prev_tick).to_f64()
+            * usec.to_f64() / 1000000.0 / ppq.to_f64()
+        prev_tick = point.tick
+        usec = point.usec
+    }
+    seconds + (tick - prev_tick).to_f64() * usec.to_f64() / 1000000.0 / ppq.to_f64()
+}
+
+// Decode a Standard MIDI File. Invalid input yields an empty song
+// (format 1, 120 BPM, no tracks) rather than trapping. Format 0
+// files are split into one track per channel; empty conductor
+// tracks are dropped. Song bpm is the initial tempo; event times
+// already account for any later tempo changes.
+pub fn midi_decode(b: Vec<u8>) -> MidiSong {
+    let empty = MidiSong {}
+    if b.len() < 14 || !midi_tag_at(b, 0, "MThd") { return move empty }
+    let header_len: u64 = be32_at(b, 4)
+    if header_len < 6 || 8 + header_len > b.len() { return move empty }
+    let format: u64 = be16_at(b, 8)
+    let division: u64 = be16_at(b, 12)
+    // SMPTE division: high byte is negative frames/sec.
+    let smpte_fps: f64 = if division >= 32768u64 {
+        (256u64 - division / 256u64).to_f64()
+    } else { 0.0 }
+    let smpte_tpf: f64 = (division % 256u64).to_f64()
+    let ppq: u64 = if division >= 32768u64 || division == 0 { 480 } else { division }
+
+    let tempos: Vec<TempoPoint> = []
+    let notes: Vec<DecodedNote> = []
+    let track_names: Vec<str> = []
+    let track_prog_ch: Vec<u64> = []
+    let track_prog_num: Vec<i64> = []
+    let track_prog_track: Vec<u64> = []
+    let track_index: u64 = 0
+
+    let pos: u64 = 8 + header_len
+    while pos + 8 <= b.len() {
+        let chunk_len: u64 = be32_at(b, pos + 4)
+        let chunk_start: u64 = pos + 8
+        let chunk_end: u64 = if chunk_start + chunk_len > b.len() {
+            b.len()
+        } else { chunk_start + chunk_len }
+        if midi_tag_at(b, pos, "MTrk") {
+            track_names.push("")
+            let tick: u64 = 0
+            let running: u64 = 0
+            let p: u64 = chunk_start
+            let active: Vec<ActiveNote> = []
+            while p < chunk_end {
+                let delta = read_vlq(b, p, chunk_end)
+                tick = tick + delta.0
+                p = delta.1
+                if p >= chunk_end { break }
+                let status: u64 = b[p].to_u64()
+                if status < 128u64 {
+                    if running == 0 { break }
+                    status = running
+                } else {
+                    p += 1
+                }
+                if status == 255u64 {
+                    // Meta event.
+                    running = 0
+                    if p >= chunk_end { break }
+                    let meta_type: u64 = b[p].to_u64()
+                    p += 1
+                    let len_read = read_vlq(b, p, chunk_end)
+                    let meta_len: u64 = len_read.0
+                    p = len_read.1
+                    if meta_type == 81u64 && meta_len == 3 && p + 3 <= chunk_end {
+                        let usec: u64 = b[p].to_u64() * 65536u64
+                            + b[p + 1].to_u64() * 256u64 + b[p + 2].to_u64()
+                        if usec > 0 { tempos.push(TempoPoint { tick, usec }) }
+                    } else if meta_type == 3u64 && track_names[track_index].is_empty() {
+                        let name_end: u64 = if p + meta_len > chunk_end {
+                            chunk_end
+                        } else { p + meta_len }
+                        track_names[track_index] = std.text.from_utf8_lossy(b[p..name_end])
+                    }
+                    p = if p + meta_len > chunk_end { chunk_end } else { p + meta_len }
+                } else if status == 240u64 || status == 247u64 {
+                    running = 0
+                    let len_read = read_vlq(b, p, chunk_end)
+                    p = len_read.1 + len_read.0
+                    if p > chunk_end { p = chunk_end }
+                } else if status >= 128u64 && status < 240u64 {
+                    running = status
+                    let hi: u64 = status - status % 16u64
+                    let channel: u64 = status % 16u64
+                    let data_len: u64 = if hi == 192u64 || hi == 208u64 { 1 } else { 2 }
+                    if p + data_len > chunk_end { break }
+                    let d1: u64 = b[p].to_u64() % 128u64
+                    let d2: u64 = if data_len == 2 { b[p + 1].to_u64() % 128u64 } else { 0 }
+                    p = p + data_len
+                    if hi == 144u64 && d2 > 0 {
+                        active.push(ActiveNote {
+                            tick, midi: d1.to_i64(), vel: d2,
+                            channel, track: track_index,
+                        })
+                    } else if hi == 128u64 || (hi == 144u64 && d2 == 0) {
+                        let found: i64 = -1
+                        let a: u64 = 0
+                        while a < active.len() {
+                            if active[a].midi == d1.to_i64()
+                                && active[a].channel == channel {
+                                found = a.to_i64()
+                                break
+                            }
+                            a += 1
+                        }
+                        if found >= 0 {
+                            let note = active[found.to_u64()].clone()
+                            notes.push(DecodedNote {
+                                track: track_index, channel,
+                                midi: note.midi, vel: note.vel,
+                                start_tick: note.tick, end_tick: tick,
+                            })
+                            // Remove the matched note, keep the rest.
+                            let kept: Vec<ActiveNote> = []
+                            let a2: u64 = 0
+                            while a2 < active.len() {
+                                if a2 != found.to_u64() { kept.push(active[a2].clone()) }
+                                a2 += 1
+                            }
+                            active = move kept
+                        }
+                    } else if hi == 192u64 {
+                        track_prog_track.push(track_index)
+                        track_prog_ch.push(channel)
+                        track_prog_num.push(d1.to_i64())
+                    }
+                } else {
+                    break
+                }
+            }
+            // Close notes still sounding at the end of the track.
+            for note in active {
+                notes.push(DecodedNote {
+                    track: track_index, channel: note.channel,
+                    midi: note.midi, vel: note.vel,
+                    start_tick: note.tick, end_tick: tick,
+                })
+            }
+            track_index += 1
+        }
+        pos = chunk_end
+    }
+
+    // Sort tempo points by tick (stable enough for equal ticks).
+    let i: u64 = 1
+    while i < tempos.len() {
+        let v = tempos[i].clone()
+        let j: u64 = i
+        while j > 0 && tempos[j - 1].tick > v.tick {
+            tempos[j] = tempos[j - 1].clone()
+            j -= 1
+        }
+        tempos[j] = v
+        i += 1
+    }
+    let bpm: f64 = if tempos.is_empty() {
+        120.0
+    } else {
+        60000000.0 / tempos[0].usec.to_f64()
+    }
+
+    // Group decoded notes into tracks.
+    let tracks: Vec<MidiTrack> = []
+    if format == 0 {
+        // One track per channel, in first-appearance order.
+        let channels_seen: Vec<u64> = []
+        for note in notes.clone() {
+            if !channels_seen.contains(note.channel) {
+                channels_seen.push(note.channel)
+            }
+        }
+        for channel in channels_seen {
+            let events: Vec<NoteEvent> = []
+            for note in notes.clone() {
+                if note.channel == channel {
+                    events.push(decoded_to_event(note, tempos.clone(), ppq, smpte_fps, smpte_tpf))
+                }
+            }
+            let program: i64 = -1
+            let k: u64 = 0
+            while k < track_prog_ch.len() {
+                if track_prog_ch[k] == channel { program = track_prog_num[k]; break }
+                k += 1
+            }
+            let name: str = if track_names.is_empty() { "" } else { track_names[0].clone() }
+            tracks.push(MidiTrack {
+                name, channel, program,
+                events: sort_events(events),
+            })
+        }
+    } else {
+        let t: u64 = 0
+        while t < track_index {
+            let events: Vec<NoteEvent> = []
+            let channel: u64 = 0
+            let channel_seen: bool = false
+            for note in notes.clone() {
+                if note.track == t {
+                    if !channel_seen { channel = note.channel; channel_seen = true }
+                    events.push(decoded_to_event(note, tempos.clone(), ppq, smpte_fps, smpte_tpf))
+                }
+            }
+            if !events.is_empty() {
+                let program: i64 = -1
+                let k: u64 = 0
+                while k < track_prog_track.len() {
+                    if track_prog_track[k] == t {
+                        program = track_prog_num[k]
+                        if !channel_seen { channel = track_prog_ch[k] }
+                        break
+                    }
+                    k += 1
+                }
+                tracks.push(MidiTrack {
+                    name: track_names[t].clone(), channel, program,
+                    events: sort_events(events),
+                })
+            }
+            t += 1
+        }
+    }
+    MidiSong { format, bpm, ppq, tracks: move tracks }
+}
+
+priv fn decoded_to_event(note: DecodedNote, tempos: Vec<TempoPoint>, ppq: u64, smpte_fps: f64, smpte_tpf: f64) -> NoteEvent {
+    let start: f64 = 0.0
+    let end: f64 = 0.0
+    if smpte_fps > 0.0 && smpte_tpf > 0.0 {
+        start = note.start_tick.to_f64() / (smpte_fps * smpte_tpf)
+        end = note.end_tick.to_f64() / (smpte_fps * smpte_tpf)
+    } else {
+        start = tick_to_seconds(note.start_tick, tempos.clone(), ppq)
+        end = tick_to_seconds(note.end_tick, tempos, ppq)
+    }
+    let dur: f64 = if end > start { end - start } else { 0.05 }
+    NoteEvent {
+        midi: note.midi, start, dur,
+        vel: note.vel.to_f64() / 127.0,
+    }
+}
+
+priv fn sort_events(events_in: Vec<NoteEvent>) -> Vec<NoteEvent> {
+    let events: Vec<NoteEvent> = events_in.clone()
+    let i: u64 = 1
+    while i < events.len() {
+        let v = events[i].clone()
+        let j: u64 = i
+        while j > 0 && (events[j - 1].start > v.start
+            || (events[j - 1].start == v.start && events[j - 1].midi > v.midi)) {
+            events[j] = events[j - 1].clone()
+            j -= 1
+        }
+        events[j] = v
+        i += 1
+    }
+    move events
+}
+
+pub fn read_midi(path: str) -> MidiSong needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut data)? } catch { _ => return MidiSong {} }
+    midi_decode(data.into_vec())
+}
+
+// All note events across tracks, sorted by start.
+pub fn midi_events(song: MidiSong) -> Vec<NoteEvent> {
+    let events: Vec<NoteEvent> = []
+    for track in song.tracks {
+        for ev in track.events { events.push(ev.clone()) }
+    }
+    sort_events(events)
+}
+
+pub fn midi_duration(song: MidiSong) -> f64 {
+    let end: f64 = 0.0
+    for track in song.tracks {
+        for ev in track.events {
+            if ev.start + ev.dur > end { end = ev.start + ev.dur }
+        }
+    }
+    end
+}
+
+// Render a song with Blood Symphony voices: program families map to
+// piano/guitar/bass (see program_instrument), channel 9 plays the
+// drum synth (36 kick, 38 snare, 42 hat). Normalized, with a short
+// ring-out tail.
+pub fn render_midi(song: MidiSong, sample_rate: u64) -> Mix {
+    let mix = mix_new(midi_duration(song.clone()) + 1.2, sample_rate)
+    let track_no: u64 = 0
+    for track in song.tracks {
+        let pan: f64 = (track_no % 5).to_f64() * 0.12 - 0.24
+        let kind: str = program_instrument(track.program)
+        for ev in track.events {
+            if track.channel == 9 {
+                let drum: str = match ev.midi {
+                    35 => "kick", 36 => "kick",
+                    38 => "snare", 40 => "snare",
+                    _ => "hat",
+                }
+                add_drum(mut mix, drum, ev.start, ev.vel)
+            } else {
+                add_instrument(mut mix, kind.clone(), ev.midi,
+                    ev.start, ev.dur, ev.vel, pan)
+            }
+        }
+        track_no += 1
+    }
+    normalize(mut mix)
+    move mix
+}

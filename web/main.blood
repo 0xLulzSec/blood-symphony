@@ -1,0 +1,418 @@
+namespace web
+
+// Blood Symphony live web on Vena: voice in, song out, pure Blood.
+//
+//   blood run web.main            (from the blood-symphony root)
+//   PORT=3000 blood run web.main
+//
+// Routes (all Vena handlers):
+//   GET  /                  upload page + demo player
+//   GET  /api/health        {"ok":true,...}   (alias /health)
+//   POST /api/voice-music   WAV 16 kHz mono 16-bit, raw body or
+//                           multipart file part; ?lang=id (default,
+//                           id-ms.tzf) or ?lang=en (en.tzf).
+//                           -> {"text":..., "audio_url":"/audio/..."}
+//   GET  /audio/{name}      rendered music WAV (web-out/)
+//   GET  /demo.wav          voice-music.wav if present, else demo.wav
+//
+// Why a thin transport in this package instead of vena_http.serve,
+// and why the IO lives in it rather than in the handlers:
+// 1. vena-http reads requests into a Blood str and drops any recv
+//    chunk that is not valid UTF-8 (`chunk.to_str() ?? ""` in
+//    next_request), and caps requests at 1 MiB — binary WAV uploads
+//    cannot survive it. This transport reads socket bytes itself
+//    (8 MiB body cap, ~4 min of 16 kHz mono).
+// 2. A Vena handler is a stored `fn(Context) -> Response`: it cannot
+//    declare `needs` and cannot `provide { std.sys.Host }` (only a
+//    program root grants Host), and Context carries no custom
+//    service. So filesystem/ASR/render work happens in the transport
+//    (inside main's provide scope) and results reach the handler as
+//    internal x-symphony-* request headers; a handler that wants a
+//    file served answers with an x-symphony-file response header and
+//    the transport fills in the bytes. Client-sent x-symphony-*
+//    headers are stripped, so none of this is client-controllable.
+// Routing, pages, validation, JSON and response rendering
+// (vena_http.render_head) are Vena's.
+//
+// Models: $SYMPHONY_ASR_MODEL_ID / $SYMPHONY_ASR_MODEL_EN, else
+// ./id-ms.tzf resp. ./en.tzf, else /tmp/id-ms.tzf resp. /tmp/en.tzf
+// (same convention as voice-music). Transcription runs in-process
+// via ta.transcribe_cpu; music via symphony.render_text_music.
+// Run from the blood-symphony root so web-out/, voice-music.wav and
+// demo.wav resolve.
+
+priv fn model_path(lang: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if lang == "en" {
+        let from_env: str = std.sys.Env.var("SYMPHONY_ASR_MODEL_EN") ?? ""
+        if from_env.len() > 0 { return from_env }
+        if std.sys.Fs.exists("./en.tzf") ?? false { return "./en.tzf" }
+        return "/tmp/en.tzf"
+    }
+    let from_env: str = std.sys.Env.var("SYMPHONY_ASR_MODEL_ID") ?? ""
+    if from_env.len() > 0 { return from_env }
+    if std.sys.Fs.exists("./id-ms.tzf") ?? false { return "./id-ms.tzf" }
+    "/tmp/id-ms.tzf"
+}
+
+priv fn home(ctx: vena.Context) -> str {
+    let page: str = "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\">"
+    page.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    page.push("<title>Blood Symphony — Suara Jadi Musik</title>")
+    page.push("<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}")
+    page.push("h1{font-size:1.6rem}button{background:#e11;color:#fff;border:0;padding:.6rem 1.2rem;border-radius:.5rem;font-size:1rem}")
+    page.push("audio{width:100%;margin:.5rem 0}pre{white-space:pre-wrap;background:#222;padding:1rem;border-radius:.5rem}</style></head><body>")
+    page.push("<h1>Blood Symphony</h1><p>Upload suara (WAV 16 kHz mono 16-bit, maks ~4 menit): ")
+    page.push("ditranskripsi ASR lokal (id-ms/en), lalu teksnya dirender jadi musik oleh Blood Symphony.</p>")
+    page.push("<p><input type=\"file\" id=\"f\" accept=\".wav,audio/wav\"> ")
+    page.push("<select id=\"lang\"><option value=\"id\">Indonesia/Melayu</option><option value=\"en\">English</option></select> ")
+    page.push("<button id=\"go\">Buat Musik</button></p>")
+    page.push("<p id=\"status\"></p><pre id=\"text\"></pre><audio id=\"out\" controls></audio>")
+    page.push("<h2>Demo</h2><audio controls src=\"/demo.wav\"></audio>")
+    page.push("<script>")
+    page.push("document.getElementById('go').onclick=async function(){")
+    page.push("var f=document.getElementById('f').files[0];var st=document.getElementById('status');")
+    page.push("if(!f){st.textContent='Pilih file WAV dulu.';return;}")
+    page.push("st.textContent='Mentranskripsi + merender...';")
+    page.push("try{var buf=await f.arrayBuffer();")
+    page.push("var r=await fetch('/api/voice-music?lang='+document.getElementById('lang').value,")
+    page.push("{method:'POST',headers:{'Content-Type':'audio/wav'},body:buf});")
+    page.push("var j=await r.json();")
+    page.push("if(!r.ok){st.textContent='Error: '+(j.error||r.status);return;}")
+    page.push("st.textContent='Selesai — '+j.bpm+' BPM, akor '+j.chords;")
+    page.push("document.getElementById('text').textContent=j.text;")
+    page.push("var a=document.getElementById('out');a.src=j.audio_url;a.play();")
+    page.push("}catch(e){st.textContent='Gagal: '+e;}};")
+    page.push("</script></body></html>")
+    page
+}
+
+@derive(std.Json)
+priv struct Health { ok: bool, service: str, model_id_ms: bool, model_en: bool }
+
+priv fn health(ctx: vena.Context) -> vena.Response {
+    vena.json(200, Health {
+        ok: true,
+        service: "blood-symphony-web",
+        model_id_ms: (ctx.header("x-symphony-model-id-ms") ?? "") == "1",
+        model_en: (ctx.header("x-symphony-model-en") ?? "") == "1",
+    })
+}
+
+@derive(std.Json)
+priv struct VoiceMusic { text: str, audio_url: str, lang: str, bpm: u64, chords: str, seconds: f64 }
+
+priv fn voice_music(ctx: vena.Context) -> vena.Response {
+    let error: str = ctx.header("x-symphony-error") ?? ""
+    if error.len() > 0 {
+        let status: u16 = (std.num.parse_u64(ctx.header("x-symphony-error-status") ?? "500") ?? 500).to_u16()
+        return vena.Response.error(status, error)
+    }
+    let audio_url: str = ctx.header("x-symphony-audio-url") ?? ""
+    if audio_url.len() == 0 {
+        return vena.Response.error(400, "kirim WAV 16kHz mono sebagai raw body atau multipart file")
+    }
+    vena.json(200, VoiceMusic {
+        text: ctx.header("x-symphony-text") ?? "",
+        audio_url,
+        lang: ctx.header("x-symphony-lang") ?? "id",
+        bpm: std.num.parse_u64(ctx.header("x-symphony-bpm") ?? "0") ?? 0,
+        chords: ctx.header("x-symphony-chords") ?? "",
+        seconds: std.num.parse_f64(ctx.header("x-symphony-seconds") ?? "0") ?? 0.0,
+    })
+}
+
+priv fn safe_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 80 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
+        if !ok { return false }
+        i += 1
+    }
+    !name.contains("..")
+}
+
+priv fn audio(ctx: vena.Context) -> vena.Response {
+    let name: str = ctx.param("name") ?? ""
+    if !safe_name(name.clone()) || !name.ends_with(".wav") {
+        return vena.Response.error(404, "not found")
+    }
+    vena.Response.bytes(200, "audio/wav", [])
+        .with_header("x-symphony-file", "web-out/${name}")
+        .with_header("cache-control", "public, max-age=3600")
+}
+
+priv fn demo(ctx: vena.Context) -> vena.Response {
+    let path: str = ctx.header("x-symphony-demo-path") ?? "demo.wav"
+    vena.Response.bytes(200, "audio/wav", [])
+        .with_header("x-symphony-file", path)
+}
+
+pub fn build_app() -> vena.App {
+    let app = vena.App.new()
+    app.page("/", home)
+    app.get("/api/health", health)
+    app.get("/health", health)
+    app.post("/api/voice-music", voice_music)
+    app.get("/audio/{name}", audio)
+    app.get("/demo.wav", demo)
+    move app
+}
+
+// ---- binary-safe transport + IO (see header note) ----
+
+priv fn find_bytes(hay: Vec<u8>, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() { return .None }
+    let i: u64 = from
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0
+        while j < needle.len() && hay[i + j] == needle.byte(j) { j += 1 }
+        if j == needle.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn hash_of(bytes: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1
+    }
+    h
+}
+
+// Raw body is the WAV itself; multipart takes the part carrying a
+// filename= (or the first part) between its header blank line and
+// the closing boundary.
+priv fn extract_wav(body: Vec<u8>, content_type: str) -> Vec<u8> {
+    if !content_type.contains("multipart/form-data") { return body.clone() }
+    let bpos = try { content_type.find("boundary=")? } catch { _ => return body.clone() }
+    let boundary: str = content_type[bpos + 9..content_type.len()].trim().clone()
+    let search_from: u64 = match find_bytes(body.clone(), "filename=", 0) {
+        .Some(p) => p,
+        .None => 0,
+    }
+    let head_end: u64 = match find_bytes(body.clone(), "\r\n\r\n", search_from) {
+        .Some(p) => p + 4,
+        .None => return body.clone(),
+    }
+    let end: u64 = match find_bytes(body.clone(), "\r\n--${boundary}", head_end) {
+        .Some(p) => p,
+        .None => body.len(),
+    }
+    body.slice(head_end, end)
+}
+
+priv fn error_headers(status: u64, message: str) -> Vec<(str, str)> {
+    [("x-symphony-error-status", "${status}"), ("x-symphony-error", message.clone())]
+}
+
+// Upload -> transcript -> rendered music; results as internal
+// headers for the voice_music handler.
+priv fn process_voice(target: str, body: Vec<u8>, content_type: str) -> Vec<(str, str)>
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+{
+    let wav: Vec<u8> = extract_wav(body, content_type)
+    if wav.len() == 0 {
+        return error_headers(400, "body kosong; kirim WAV 16kHz mono raw atau multipart file")
+    }
+    let lang: str = if target.contains("lang=en") { "en" } else { "id" }
+    let hash: u64 = hash_of(wav.clone())
+    let upload: str = "web-out/upload-${hash}.wav"
+    let _dir = try { std.sys.Fs.make_dir_all("web-out")? } catch { _ => () }
+    let written: bool = try { std.sys.Fs.write_atomic(upload.clone(), wav)?; true } catch { _ => false }
+    if !written {
+        return error_headers(500, "tidak bisa menulis ${upload} (jalankan dari root blood-symphony)")
+    }
+    let model: str = model_path(lang.clone())
+    let transcript: str = try { ta.transcribe_cpu(model.clone(), upload)? } catch {
+        ta.WavError { message: m } => return error_headers(422, m),
+        ta.TzfError { message: m } => return error_headers(500, "model ASR: ${m}"),
+        _ => return error_headers(500, "transkripsi gagal (model ${model})"),
+    }
+    let seed: str = if transcript.len() > 0 { transcript.clone() } else { "sunyi" }
+    let name: str = "music-${hash}.wav"
+    let out_path: str = "web-out/${name}"
+    let seconds: f64 = symphony.render_text_music(seed.clone(), out_path.clone())
+    if !(std.sys.Fs.exists(out_path) ?? false) {
+        return error_headers(500, "render musik gagal menulis ${out_path}")
+    }
+    let plan: symphony.TextMusic = symphony.text_music_plan(seed)
+    [
+        ("x-symphony-text", transcript),
+        ("x-symphony-audio-url", "/audio/${name}"),
+        ("x-symphony-lang", lang),
+        ("x-symphony-bpm", "${plan.bpm.to_u64()}"),
+        ("x-symphony-chords", plan.chords),
+        ("x-symphony-seconds", "${seconds}"),
+    ]
+}
+
+priv fn write_response(conn: std.os.Fd, resp: vena.Response) needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(vena_http.render_head(resp, false))
+    if resp.bytes.len() > 0 {
+        out.push_bytes(resp.bytes)
+    } else {
+        out.push_str(resp.body)
+    }
+    let _ = try { std.os.write_all(conn, out.into_vec())? } catch { _ => () }
+}
+
+priv fn handle_conn(app: vena.App, move conn: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.os.Libc }
+{
+    defer std.os.close_quiet(move conn)
+    let buffer: Vec<u8> = []
+    let head_end: u64 = 0
+    while true {
+        match find_bytes(buffer.clone(), "\r\n\r\n", 0) {
+            .Some(p) => { head_end = p; break },
+            .None => (),
+        }
+        if buffer.len() > 65536 { return }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => return }
+        if n == 0 { return }
+        for b in chunk.into_vec() { buffer.push(b) }
+    }
+    let head_bytes = std.bytes.Bytes.new()
+    head_bytes.push_bytes(buffer.slice(0, head_end))
+    let head: str = try { head_bytes.to_str()? } catch { _ => return }
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.is_empty() { return }
+    let parts: Vec<str> = lines[0].split(" ")
+    if parts.len() < 2 { return }
+    let method = vena_http.parse_method(parts[0].clone()) ?? return
+    let target: str = parts[1].clone()
+
+    let headers: Vec<(str, str)> = []
+    let content_length: u64 = 0
+    let content_type: str = ""
+    let expect_continue: bool = false
+    let chunked: bool = false
+    let li: u64 = 1
+    while li < lines.len() {
+        let line: str = lines[li].clone()
+        let colon: u64 = try { line.find(":")? } catch { _ => line.len() }
+        if colon < line.len() {
+            let name: str = line[0..colon].trim().clone()
+            let value: str = line[colon + 1..line.len()].trim().clone()
+            let lower: str = std.text.ascii_lower_str(name.clone())
+            if lower == "content-length" {
+                content_length = std.num.parse_u64(value.clone()) ?? 0
+            } else if lower == "content-type" {
+                content_type = value.clone()
+            } else if lower == "expect" && std.text.ascii_lower_str(value.clone()).contains("100-continue") {
+                expect_continue = true
+            } else if lower == "transfer-encoding" && std.text.ascii_lower_str(value.clone()).contains("chunked") {
+                chunked = true
+            }
+            if !lower.starts_with("x-symphony-") {
+                headers.push((name, value))
+            }
+        }
+        li += 1
+    }
+    if chunked {
+        write_response(conn, vena.Response.error(411, "chunked tidak didukung; kirim Content-Length"))
+        return
+    }
+    if content_length > 8388608 {
+        write_response(conn, vena.Response.error(413, "WAV maks 8 MiB (~4 menit 16kHz mono)"))
+        return
+    }
+    if expect_continue {
+        let _ = try { std.os.write_all(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? } catch { _ => () }
+    }
+    let body_start: u64 = head_end + 4
+    while buffer.len() < body_start + content_length {
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => return }
+        if n == 0 { break }
+        for b in chunk.into_vec() { buffer.push(b) }
+    }
+    if buffer.len() < body_start + content_length { return }
+    let body: Vec<u8> = buffer.slice(body_start, body_start + content_length)
+
+    let q: u64 = try { target.find("?")? } catch { _ => target.len() }
+    let path_only: str = target[0..q].clone()
+    let req = vena.Request.new(method, target.clone())
+    req.headers = headers
+    if method == .Post && path_only == "/api/voice-music" {
+        for pair in process_voice(target.clone(), body, content_type) {
+            req.headers.push(pair.clone())
+        }
+    } else {
+        if method == .Get && (path_only == "/api/health" || path_only == "/health") {
+            let id_ok: str = if std.sys.Fs.exists(model_path("id")) ?? false { "1" } else { "0" }
+            let en_ok: str = if std.sys.Fs.exists(model_path("en")) ?? false { "1" } else { "0" }
+            req.headers.push(("x-symphony-model-id-ms", id_ok))
+            req.headers.push(("x-symphony-model-en", en_ok))
+        }
+        if method == .Get && path_only == "/demo.wav" {
+            let from_env: str = std.sys.Env.var("DEMO_WAV") ?? ""
+            let demo_path: str = if from_env.len() > 0 {
+                from_env
+            } else if std.sys.Fs.exists("voice-music.wav") ?? false {
+                "voice-music.wav"
+            } else {
+                "demo.wav"
+            }
+            req.headers.push(("x-symphony-demo-path", demo_path))
+        }
+        if body.len() > 0 {
+            let body_bytes = std.bytes.Bytes.new()
+            body_bytes.push_bytes(body)
+            req.body = try { body_bytes.to_str()? } catch { _ => "" }
+        }
+    }
+    let resp = app.handle(move req)
+    // File responses: handler named the file, transport fills bytes.
+    let file_path: str = ""
+    let kept: Vec<(str, str)> = []
+    for pair in resp.headers {
+        if pair.0 == "x-symphony-file" {
+            file_path = pair.1.clone()
+        } else {
+            kept.push(pair.clone())
+        }
+    }
+    if file_path.len() > 0 {
+        resp.headers = kept
+        match try { std.sys.Fs.read(file_path.clone())? } catch { _ => [] } {
+            bytes => {
+                if bytes.is_empty() {
+                    write_response(conn, vena.Response.error(404, "not found: ${file_path}"))
+                    return
+                }
+                resp.bytes = bytes
+            },
+        }
+    }
+    write_response(conn, resp)
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let port_text: str = std.sys.Env.var("PORT") ?? "3000"
+        let port: u16 = (std.num.parse_u64(port_text) ?? 3000).to_u16()
+        let listener = std.os.tcp_listen(0, port, 128)?
+        defer std.os.close_quiet(move listener)
+        std.sys.Stdio.eprintln("blood-symphony web (Vena) listening on http://0.0.0.0:${port}")
+        // Sequential accept loop: the ASR package reaches a
+        // non-shareable extern service (its Metal stub FFI), so
+        // Blood refuses to call transcribe_cpu from forked workers.
+        // One request at a time; transcription itself parallelizes
+        // over PoolTasks. Fine for a local live demo.
+        let app = build_app()
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            handle_conn(app, move conn)
+        }
+        app.close()
+    }
+}

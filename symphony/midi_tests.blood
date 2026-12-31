@@ -1,0 +1,118 @@
+namespace symphony
+
+test "midi format 1 roundtrip keeps notes tempo and program" {
+    let events: Vec<NoteEvent> = pattern_to_events("A4 . C5 - E5 .", 112.0, 0.0, 0.8)
+    assert events.len() == 3
+    assert events[1].midi == 72
+    // "-" sustains C5 by an extra 16th.
+    assert events[1].dur > events[0].dur + 0.1
+    let bytes: Vec<u8> = events_to_midi(events, 112.0)
+    // MThd, format 1, 2 tracks (conductor + melody), 480 ppq.
+    assert bytes[0] == 77u8 && bytes[1] == 84u8
+    assert bytes[9] == 1u8
+    assert bytes[11] == 2u8
+    assert bytes[12] == 1u8 && bytes[13] == 224u8
+    let song: MidiSong = midi_decode(bytes)
+    assert song.format == 1
+    assert std.f64.abs(song.bpm - 112.0) < 0.5
+    assert song.tracks.len() == 1
+    assert song.tracks[0].name == "melody"
+    assert song.tracks[0].program == 0
+    let back: Vec<NoteEvent> = midi_events(song)
+    assert back.len() == 3
+    assert back[0].midi == 69
+    assert std.f64.abs(back[0].start) < 0.01
+    assert back[1].midi == 72
+    assert std.f64.abs(back[1].start - 60.0 / 112.0 / 2.0) < 0.01
+    assert back[2].midi == 76
+    assert back[0].vel > 0.7 && back[0].vel < 0.9
+}
+
+test "midi format 0 merges tracks and splits by channel on read" {
+    let melody = MidiTrack {
+        name: "lead", channel: 0, program: 25,
+        events: pattern_to_events("E5 . D5 .", 120.0, 0.0, 0.9),
+    }
+    let bass = MidiTrack {
+        name: "bass", channel: 1, program: 33,
+        events: pattern_to_events("A2 . . .", 120.0, 0.0, 0.7),
+    }
+    let drums = MidiTrack {
+        name: "drums", channel: 9, program: -1,
+        events: [
+            NoteEvent { midi: 36, start: 0.0, dur: 0.1, vel: 1.0 },
+            NoteEvent { midi: 38, start: 0.5, dur: 0.1, vel: 0.8 },
+        ],
+    }
+    let song = MidiSong { format: 0, bpm: 120.0, ppq: 480, tracks: [melody, bass, drums] }
+    let bytes: Vec<u8> = midi_encode(song)
+    assert bytes[9] == 0u8
+    assert bytes[11] == 1u8
+    let back: MidiSong = midi_decode(bytes)
+    assert back.format == 0
+    assert std.f64.abs(back.bpm - 120.0) < 0.5
+    assert back.tracks.len() == 3
+    assert midi_events(back.clone()).len() == 5
+    let saw_guitar: bool = false
+    let saw_drums: bool = false
+    for track in back.tracks {
+        if track.channel == 0 && track.program == 25 { saw_guitar = true }
+        if track.channel == 9 && track.events.len() == 2 { saw_drums = true }
+    }
+    assert saw_guitar
+    assert saw_drums
+    // Rendering maps programs to voices and channel 9 to drums.
+    let mix: Mix = render_midi(back, 44100)
+    assert peak(mix.clone()) > 0.1
+    assert peak(mix) <= 0.967
+}
+
+test "midi decode handles running status and tempo change" {
+    // Hand-built format 0 file, 480 ppq: tempo 120 BPM, note 69 on
+    // at tick 0, running-status note 72 on at tick 480, tempo drops
+    // to 60 BPM at tick 480, both off at tick 960.
+    let bytes: Vec<u8> = [
+        77u8, 84u8, 104u8, 100u8, 0u8, 0u8, 0u8, 6u8,
+        0u8, 0u8, 0u8, 1u8, 1u8, 224u8,
+        77u8, 84u8, 114u8, 107u8, 0u8, 0u8, 0u8, 34u8,
+        0u8, 255u8, 81u8, 3u8, 7u8, 161u8, 32u8,
+        0u8, 144u8, 69u8, 100u8,
+        131u8, 96u8, 72u8, 90u8,
+        0u8, 255u8, 81u8, 3u8, 15u8, 66u8, 64u8,
+        131u8, 96u8, 128u8, 69u8, 64u8,
+        0u8, 72u8, 0u8,
+        0u8, 255u8, 47u8, 0u8,
+    ]
+    let song: MidiSong = midi_decode(bytes)
+    assert std.f64.abs(song.bpm - 120.0) < 0.5
+    let events: Vec<NoteEvent> = midi_events(song)
+    assert events.len() == 2
+    assert events[0].midi == 69
+    assert events[1].midi == 72
+    // Note 72 starts after one beat at 120 BPM = 0.5s; its release
+    // is one beat later at 60 BPM, so it lasts a full second.
+    assert std.f64.abs(events[1].start - 0.5) < 0.01
+    assert std.f64.abs(events[1].dur - 1.0) < 0.01
+    assert std.f64.abs(events[0].dur - 1.5) < 0.01
+}
+
+test "midi decode rejects garbage and pattern export is stable" {
+    let song: MidiSong = midi_decode([1u8, 2u8, 3u8])
+    assert song.tracks.is_empty()
+    let a: Vec<u8> = pattern_to_midi("C4 E4 G4", 100.0, 0.8)
+    let b: Vec<u8> = pattern_to_midi("C4 E4 G4", 100.0, 0.8)
+    assert a.len() == b.len()
+    assert midi_events(midi_decode(a)).len() == 3
+    // File roundtrip on an in-memory filesystem.
+    provide { std.sys.MemFs } {
+        let track = MidiTrack {
+            name: "lead", channel: 0, program: 0,
+            events: pattern_to_events("A4 C5", 112.0, 0.0, 0.8),
+        }
+        write_midi("song.mid", MidiSong {
+            format: 1, bpm: 112.0, ppq: 480, tracks: [track],
+        })
+        let back: MidiSong = read_midi("song.mid")
+        assert midi_events(back).len() == 2
+    }
+}

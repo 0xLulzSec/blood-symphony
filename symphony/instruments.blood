@@ -1,0 +1,294 @@
+namespace symphony
+
+// Blood Symphony instruments — physical-ish synth voices in pure Blood.
+// Piano: inharmonic harmonic series with per-partial decay + hammer
+// noise. Guitar: Karplus-Strong plucked string (noise-excited delay
+// line with fractional-delay tuning). Bass: harmonic stack through an
+// envelope-swept one-pole lowpass, plus a sub octave. Chorus:
+// stereo modulated delay, LFO phase-inverted between channels.
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn pan_gains(vel: f64, pan: f64) -> (f64, f64) {
+    (vel * (1.0 - pan * 0.5), vel * (1.0 + pan * 0.5))
+}
+
+// Fade the last `fade` seconds of a render window to zero so short
+// notes never click.
+priv fn tail_fade(t: f64, total: f64, fade: f64) -> f64 {
+    if t > total - fade {
+        let k: f64 = (total - t) / fade
+        if k < 0.0 { 0.0 } else { k }
+    } else { 1.0 }
+}
+
+// Piano voice. The note rings past `dur` (a decay tail of up to
+// 0.6s); higher velocity brightens the upper partials.
+pub fn add_piano(mut mix: Mix, midi: i64, start: f64, dur: f64, vel: f64, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let freq: f64 = note_freq(midi)
+    let v: f64 = clamp01(vel)
+    let total: f64 = dur + 0.6
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (total * sr).to_u64()
+    let gains = pan_gains(v, pan)
+    // Partial amplitudes: 1/n^1.4, tilted by velocity brightness.
+    let bright: f64 = 0.45 + 0.55 * v
+    let amps: Vec<f64> = []
+    let freqs: Vec<f64> = []
+    let decays: Vec<f64> = []
+    let n: u64 = 1
+    while n <= 8 {
+        let nf: f64 = n.to_f64()
+        // Slight inharmonicity: f_n = n*f*sqrt(1 + B*n^2).
+        freqs.push(nf * freq * std.f64.sqrt(1.0 + 0.00025 * nf * nf))
+        amps.push(std.f64.pow(bright, nf - 1.0) / std.f64.pow(nf, 1.4))
+        // Upper partials die first; low notes ring longer.
+        decays.push(0.8 + freq / 900.0 + 0.85 * (nf - 1.0))
+        n += 1
+    }
+    let noise_state: u64 = 2862933555777941757u64
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let s: f64 = 0.0
+        let p: u64 = 0
+        while p < 8 {
+            s = s + amps[p] * std.f64.sin(6.283185307179586 * freqs[p] * t)
+                * std.f64.exp(-t * decays[p])
+            p += 1
+        }
+        // Hammer thump: short burst of decaying noise.
+        if t < 0.03 {
+            let nz = osc(.Noise, 0.0, noise_state)
+            noise_state = nz.1
+            s = s + nz.0 * 0.10 * std.f64.exp(-t * 160.0)
+        }
+        let attack: f64 = if t < 0.003 { t / 0.003 } else { 1.0 }
+        let out: f64 = s * 0.62 * attack * tail_fade(t, total, 0.05)
+        mix.left[idx] = mix.left[idx] + out * gains.0
+        mix.right[idx] = mix.right[idx] + out * gains.1
+        i += 1
+    }
+}
+
+// Guitar voice: Karplus-Strong plucked string. The delay line is
+// excited with the triangular displacement of a plucked string
+// (peak at the pick position) plus a little noise for attack bite;
+// each period the line is lowpassed (the averaging that both tunes
+// and damps the string), so brightness decays like a real pluck.
+// Rings past `dur` with a tail of up to 0.8s.
+pub fn add_guitar(mut mix: Mix, midi: i64, start: f64, dur: f64, vel: f64, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let freq: f64 = note_freq(midi)
+    let v: f64 = clamp01(vel)
+    let total: f64 = dur + 0.8
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (total * sr).to_u64()
+    let gains = pan_gains(v, pan)
+    // Averaging adds half a sample of delay; compensate, and use the
+    // fractional remainder as a blend for finer tuning.
+    let period: f64 = sr / freq - 0.5
+    let line_len: u64 = if period < 2.0 { 2 } else { period.to_u64() }
+    let frac: f64 = period - line_len.to_f64()
+    let line: Vec<f64> = []
+    let noise_state: u64 = 88172645463325252u64
+    let prev_noise: f64 = 0.0
+    let i: u64 = 0
+    while i < line_len {
+        let nz = osc(.Noise, 0.0, noise_state)
+        noise_state = nz.1
+        // Triangular pluck displacement, pick at 20% of the string:
+        // harmonic amplitudes fall as 1/k^2, like a real pluck.
+        let x: f64 = i.to_f64() / line_len.to_f64()
+        let tri: f64 = if x < 0.2 { x / 0.2 } else { (1.0 - x) / 0.8 }
+        line.push(0.85 * (tri * 2.0 - 1.0)
+            + 0.15 * (0.72 * nz.0 + 0.28 * prev_noise))
+        prev_noise = nz.0
+        i += 1
+    }
+    // Remove the excitation mean: the averaging loop preserves DC,
+    // which would otherwise ring as a constant offset.
+    let mean: f64 = 0.0
+    for v in line.clone() { mean = mean + v }
+    mean = mean / line_len.to_f64()
+    i = 0
+    while i < line_len { line[i] = line[i] - mean; i += 1 }
+    // Per-period damping; higher strings decay faster, as on a guitar.
+    let damp: f64 = 0.9965 - freq / 400000.0
+    let body: f64 = 0.0
+    let pos: u64 = 0
+    i = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let cur: f64 = line[pos]
+        let nxt: f64 = line[(pos + 1) % line_len]
+        let nxt2: f64 = line[(pos + 2) % line_len]
+        let avg1: f64 = 0.5 * (cur + nxt)
+        let avg2: f64 = 0.5 * (nxt + nxt2)
+        line[pos] = damp * ((1.0 - frac) * avg1 + frac * avg2)
+        pos = (pos + 1) % line_len
+        // Gentle body lowpass.
+        body = body + 0.32 * (cur - body)
+        let out: f64 = body * 0.95 * tail_fade(t, total, 0.06)
+        mix.left[idx] = mix.left[idx] + out * gains.0
+        mix.right[idx] = mix.right[idx] + out * gains.1
+        i += 1
+    }
+}
+
+// Bass voice: harmonic stack + sub octave through a lowpass whose
+// cutoff sweeps down from the attack (the classic synth-bass "wow").
+pub fn add_bass(mut mix: Mix, midi: i64, start: f64, dur: f64, vel: f64, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let freq: f64 = note_freq(midi)
+    let v: f64 = clamp01(vel)
+    let total: f64 = dur + 0.08
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (total * sr).to_u64()
+    let gains = pan_gains(v, pan)
+    let lp: f64 = 0.0
+    let coeff: f64 = 0.2
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        if i % 32 == 0 {
+            let cutoff: f64 = 240.0 + (900.0 + 2600.0 * v) * std.f64.exp(-t * 7.0)
+            coeff = 1.0 - std.f64.exp(-6.283185307179586 * cutoff / sr)
+        }
+        let raw: f64 = std.f64.sin(6.283185307179586 * freq * t)
+            + 0.5 * std.f64.sin(6.283185307179586 * freq * 2.0 * t)
+            + 0.33 * std.f64.sin(6.283185307179586 * freq * 3.0 * t)
+            + 0.22 * std.f64.sin(6.283185307179586 * freq * 4.0 * t)
+            + 0.35 * std.f64.sin(6.283185307179586 * freq * 0.5 * t)
+        lp = lp + coeff * (raw - lp)
+        let attack: f64 = if t < 0.005 { t / 0.005 } else { 1.0 }
+        let sustain: f64 = 0.72 + 0.28 * std.f64.exp(-t * 3.0)
+        let out: f64 = lp * 0.5 * attack * sustain * tail_fade(t, total, 0.05)
+        mix.left[idx] = mix.left[idx] + out * gains.0
+        mix.right[idx] = mix.right[idx] + out * gains.1
+        i += 1
+    }
+}
+
+// Dispatch by instrument name: "piano", "guitar", "bass"; anything
+// else falls back to a plucked sine.
+pub fn add_instrument(mut mix: Mix, kind: str, midi: i64, start: f64, dur: f64, vel: f64, pan: f64) {
+    match kind {
+        "piano" => add_piano(mut mix, midi, start, dur, vel, pan),
+        "guitar" => add_guitar(mut mix, midi, start, dur, vel, pan),
+        "bass" => add_bass(mut mix, midi, start, dur, vel, pan),
+        _ => {
+            let pluck = Adsr { attack: 0.005, decay: 0.18, sustain: 0.35, release: 0.25 }
+            add_note(mut mix, midi, start, dur, vel, .Sine, pluck, pan)
+        }
+    }
+}
+
+// General MIDI program number for an instrument name (used by the
+// MIDI exporter / renderer mapping).
+pub fn instrument_program(kind: str) -> i64 {
+    match kind {
+        "piano" => 0,
+        "guitar" => 25,
+        "bass" => 33,
+        _ => 0,
+    }
+}
+
+// Instrument name for a General MIDI program number: piano family
+// 0-7, guitar 24-31, bass 32-39, everything else "sine".
+pub fn program_instrument(program: i64) -> str {
+    if program >= 24 && program <= 31 { "guitar" }
+    else if program >= 32 && program <= 39 { "bass" }
+    else if program >= 0 && program <= 7 { "piano" }
+    else { "sine" }
+}
+
+// Sequencer with an instrument voice. Same 16th-note grid as
+// seq_notes; "-" sustains the previous note by one more step.
+pub fn seq_instrument(mut mix: Mix, pattern: str, bpm: f64, start: f64, vel: f64, kind: str, pan: f64) -> f64 {
+    let step: f64 = 60.0 / bpm / 4.0
+    let tokens: Vec<str> = pattern.split(" ")
+    // First pass: collect (midi, start_step, length_steps).
+    let notes_midi: Vec<i64> = []
+    let notes_at: Vec<u64> = []
+    let notes_len: Vec<u64> = []
+    let i: u64 = 0
+    for tok in tokens {
+        if tok == "-" {
+            if !notes_len.is_empty() {
+                let last: u64 = notes_len.len() - 1
+                notes_len[last] = notes_len[last] + 1
+            }
+        } else if tok != "." && !tok.is_empty() {
+            let midi: i64 = note_midi(tok)
+            if midi >= 0 {
+                notes_midi.push(midi)
+                notes_at.push(i)
+                notes_len.push(2)
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < notes_midi.len() {
+        add_instrument(mut mix, kind.clone(), notes_midi[j],
+            start + notes_at[j].to_f64() * step,
+            notes_len[j].to_f64() * step * 0.95, vel, pan)
+        j += 1
+    }
+    tokens.len().to_f64() * step
+}
+
+// Stereo chorus: modulated delay (base ~14ms, depth in ms) mixed
+// back with the dry signal; the right channel's LFO is phase
+// inverted for width. rate in Hz (typical 0.2-1.5), wet 0..1.
+pub fn chorus(mut mix: Mix, rate: f64, depth_ms: f64, wet: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let w: f64 = clamp01(wet)
+    if w <= 0.0 || mix.left.is_empty() { return }
+    let depth: f64 = if depth_ms > 10.0 { 0.010 } else if depth_ms < 0.0 { 0.0 } else { depth_ms / 1000.0 }
+    let base: f64 = 0.014
+    let dry_left: Vec<f64> = mix.left.clone()
+    let dry_right: Vec<f64> = mix.right.clone()
+    let i: u64 = 0
+    while i < mix.left.len() {
+        let t: f64 = i.to_f64() / sr
+        let lfo: f64 = std.f64.sin(6.283185307179586 * rate * t)
+        let ch: u64 = 0
+        while ch < 2 {
+            let sign: f64 = if ch == 0 { 1.0 } else { -1.0 }
+            let delay_s: f64 = base + depth * sign * lfo
+            let pos: f64 = i.to_f64() - delay_s * sr
+            let delayed: f64 = if pos < 0.0 { 0.0 } else {
+                let at: u64 = pos.to_u64()
+                let frac: f64 = pos - at.to_f64()
+                if ch == 0 {
+                    if at + 1 < dry_left.len() {
+                        dry_left[at] * (1.0 - frac) + dry_left[at + 1] * frac
+                    } else { dry_left[at] }
+                } else {
+                    if at + 1 < dry_right.len() {
+                        dry_right[at] * (1.0 - frac) + dry_right[at + 1] * frac
+                    } else { dry_right[at] }
+                }
+            }
+            if ch == 0 {
+                mix.left[i] = dry_left[i] * (1.0 - 0.5 * w) + delayed * w
+            } else {
+                mix.right[i] = dry_right[i] * (1.0 - 0.5 * w) + delayed * w
+            }
+            ch += 1
+        }
+        i += 1
+    }
+}

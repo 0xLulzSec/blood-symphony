@@ -1,0 +1,93 @@
+namespace symphony
+
+priv fn window_rms(mix: Mix, from_s: f64, to_s: f64) -> f64 {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let from: u64 = (from_s * sr).to_u64()
+    let to: u64 = (to_s * sr).to_u64()
+    let sum: f64 = 0.0
+    let i: u64 = from
+    while i < to && i < mix.left.len() {
+        sum = sum + mix.left[i] * mix.left[i]
+        i += 1
+    }
+    std.f64.sqrt(sum / (to - from).to_f64())
+}
+
+// Rough pitch from zero crossings over a window.
+priv fn zero_crossing_hz(mix: Mix, from_s: f64, to_s: f64) -> f64 {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let from: u64 = (from_s * sr).to_u64()
+    let to: u64 = (to_s * sr).to_u64()
+    let crossings: u64 = 0
+    let i: u64 = from + 1
+    while i < to && i < mix.left.len() {
+        if (mix.left[i - 1] < 0.0 && mix.left[i] >= 0.0)
+            || (mix.left[i - 1] >= 0.0 && mix.left[i] < 0.0) {
+            crossings += 1
+        }
+        i += 1
+    }
+    crossings.to_f64() / 2.0 / (to_s - from_s)
+}
+
+test "piano decays and is pitched" {
+    let mix = mix_new(2.0, 44100)
+    add_piano(mut mix, 69, 0.0, 1.2, 0.9, 0.0)
+    assert peak(mix.clone()) > 0.2
+    let early: f64 = window_rms(mix.clone(), 0.02, 0.22)
+    let late: f64 = window_rms(mix.clone(), 1.0, 1.4)
+    assert early > late * 2.5
+    let hz: f64 = zero_crossing_hz(mix, 0.05, 0.45)
+    assert hz > 400.0 && hz < 500.0
+}
+
+test "guitar karplus-strong plucks and decays" {
+    let mix = mix_new(2.5, 44100)
+    add_guitar(mut mix, 64, 0.0, 1.5, 0.9, 0.0)
+    assert peak(mix.clone()) > 0.15
+    let early: f64 = window_rms(mix.clone(), 0.02, 0.22)
+    let late: f64 = window_rms(mix.clone(), 1.6, 2.1)
+    assert early > late * 3.0
+    // E4 = 329.6 Hz; once the pluck harmonics decay, the string
+    // fundamental dominates zero crossings.
+    let hz: f64 = zero_crossing_hz(mix, 0.5, 1.1)
+    assert hz > 280.0 && hz < 390.0
+}
+
+test "bass is low, sustained, and sequencer plays instruments" {
+    let mix = mix_new(2.0, 44100)
+    add_bass(mut mix, 33, 0.0, 1.0, 0.9, 0.0)
+    assert peak(mix.clone()) > 0.15
+    // A1 = 55 Hz (sub octave adds 27.5 Hz energy).
+    let hz: f64 = zero_crossing_hz(mix.clone(), 0.1, 0.9)
+    assert hz > 35.0 && hz < 90.0
+    let held: f64 = window_rms(mix, 0.6, 0.95)
+    assert held > 0.03
+    let song = mix_new(2.0, 44100)
+    let used: f64 = seq_instrument(mut song, "A4 . C5 - E5 . . .",
+        120.0, 0.0, 0.8, "guitar", 0.0)
+    assert std.f64.abs(used - 1.0) < 0.001
+    assert peak(song) > 0.1
+    assert instrument_program("guitar") == 25
+    assert program_instrument(33) == "bass"
+    assert program_instrument(0) == "piano"
+}
+
+test "chorus widens without blowing up" {
+    let mix = mix_new(1.5, 44100)
+    add_piano(mut mix, 69, 0.0, 1.2, 0.8, 0.0)
+    let dry_left: Vec<f64> = mix.left.clone()
+    chorus(mut mix, 0.8, 5.0, 0.5)
+    // Signal changed, channels now differ, level stays sane.
+    let changed: f64 = 0.0
+    let stereo_diff: f64 = 0.0
+    let i: u64 = 0
+    while i < mix.left.len() {
+        changed = changed + std.f64.abs(mix.left[i] - dry_left[i])
+        stereo_diff = stereo_diff + std.f64.abs(mix.left[i] - mix.right[i])
+        i += 1
+    }
+    assert changed > 1.0
+    assert stereo_diff > 1.0
+    assert peak(mix) < 1.2
+}

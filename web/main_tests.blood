@@ -1,0 +1,24 @@
+namespace web
+
+test "raw body passes through extract_wav untouched" {
+    let body: Vec<u8> = std.bytes.of_str("RIFF....WAVEfmt ")
+    assert extract_wav(body.clone(), "audio/wav") == body
+}
+
+test "multipart extract_wav returns the file part bytes" {
+    let raw: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFdataWAVE\r\n--abc--\r\n"
+    let wav: Vec<u8> = extract_wav(std.bytes.of_str(raw), "multipart/form-data; boundary=abc")
+    assert wav == std.bytes.of_str("RIFFdataWAVE")
+}
+
+test "safe_name rejects traversal and separators" {
+    assert safe_name("music-123.wav")
+    assert !safe_name("../demo.wav")
+    assert !safe_name("a/b.wav")
+    assert !safe_name("")
+}
+
+test "hash_of is deterministic and content-sensitive" {
+    assert hash_of(std.bytes.of_str("halo")) == hash_of(std.bytes.of_str("halo"))
+    assert hash_of(std.bytes.of_str("halo")) != hash_of(std.bytes.of_str("halp"))
+}

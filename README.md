@@ -142,13 +142,30 @@ demo.wav            rendered demo (regenerate with blood run demo.main)
 voice-music.wav     voice -> music render (regenerate with voice_music.main)
 ```
 
+## Voice to music, web, MIDI, instruments
+
+- **Voice → text → music** — `voice-music/` transcribes speech with
+  `symphony-asr` (tinyasr.blood Linux CPU port, pack id-ms/en) and maps
+  the text deterministically to melody/chords/drums.
+- **Live web on Vena** — `web/` serves an upload page; POST a 16 kHz
+  mono WAV to `/api/voice-music?lang=id|en`, get `{text, audio_url}`
+  and play the rendered music. See `web/README.md`.
+- **MIDI** — SMF format 0/1 export and 0/1/2 import in pure Blood
+  (`symphony/midi.blood`); clone CLI writes `.mid`, imports `.mid` to WAV.
+- **Instruments** — piano (inharmonic partials), guitar
+  (Karplus-Strong pluck), bass synth, chorus (`symphony/instruments.blood`).
+- **Clone accuracy** — autocorrelation tempo (demo detected 112.25 BPM
+  vs 112 true) and melody separation via harmonic masking + Viterbi
+  (precision 0.79, recall 0.86 on the demo ground truth).
+- **ASR CPU tuning** — SIMD f32x8 FMA encoder: 3.8x faster encoder,
+  2.27x realtime end-to-end on the shared VM, transcripts identical.
+
 ## Roadmap
 
 - FM synthesis and wavetable oscillators
-- Biquad filters with resonance, chorus/flanger
-- MIDI file import/export
+- Biquad filters with resonance, flanger
 - Live playback via FFI audio backend
-- Web studio on Vena (piano roll in the browser, Blood renders)
+- Piano-roll web studio (browser editor, Blood renders)
 
 ## License
 

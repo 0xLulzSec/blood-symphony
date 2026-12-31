@@ -4,18 +4,61 @@
 /// layout (int4 weights dequantized to f32 at load): the reference the Metal kernels are checked against.
 namespace ta
 
-priv fn softplus(x: f32) -> f32 { std.f32.max(x, 0.0) + std.f32.ln(1.0 + std.f32.exp(-std.f32.abs(x))) }
-
-/// softplus(v - shift) - 0.08 v - c, in place.
-priv fn swoosh(mut x: Vec<f32>, shift: f32, c: f32) {
-    for i in 0u64..x.len() {
-        let v = x[i]
-        x[i] = softplus(v - shift) - 0.08 * v - c
-    }
+/// softplus with the saturated tails cut off: for |x| > 16 the dropped
+/// ln(1 + exp(-|x|)) term is under 1.2e-7, below f32 resolution at these
+/// magnitudes, so most large activations skip exp+ln entirely.
+priv fn softplus(x: f32) -> f32 {
+    if x > 16.0 { return x }
+    if x < -16.0 { return 0.0 }
+    std.f32.max(x, 0.0) + std.f32.ln(1.0 + std.f32.exp(-std.f32.abs(x)))
 }
-priv fn swoosh_l(mut x: Vec<f32>) { swoosh(mut x, 4.0, 0.035) }
-priv fn swoosh_r(mut x: Vec<f32>) { swoosh(mut x, 1.0, 0.3132617) }
-priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+/// softplus(v - shift) - 0.08 v - c, in place, over row-sized chunks.
+priv fn swoosh(mut x: Vec<f32>, shift: f32, c: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x, 16384, |_blk, mut chunk| {
+        for i in 0u64..chunk.len() {
+            let v = chunk[i]
+            chunk[i] = softplus(v - shift) - 0.08 * v - c
+        }
+    })
+}
+priv fn swoosh_l(mut x: Vec<f32>) needs { std.tasks.Tasks } { swoosh(mut x, 4.0, 0.035) }
+priv fn swoosh_r(mut x: Vec<f32>) needs { std.tasks.Tasks } { swoosh(mut x, 1.0, 0.3132617) }
+priv fn sigmoid(x: f32) -> f32 {
+    if x > 16.0 { return 1.0 }
+    if x < -16.0 { return 0.0 }
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+priv fn tanh_sat(x: f32) -> f32 {
+    if x > 9.0 { return 1.0 }
+    if x < -9.0 { return -1.0 }
+    std.f32.tanh(x)
+}
+
+/// Dot product a[ao..ao+n] . b[bo..bo+n]: two f32x8 FMA accumulators
+/// (16-wide unroll) plus a scalar tail. Lane partial sums reassociate
+/// the addition vs the old scalar loop; the difference is at f32
+/// rounding level.
+priv fn dot8(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32 {
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i), std.simd.f32x8.load_slice(b, bo + i), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i + 8), std.simd.f32x8.load_slice(b, bo + i + 8), acc1)
+        i += 16
+    }
+    while i + 8 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i), std.simd.f32x8.load_slice(b, bo + i), acc0)
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        s += a[ao + i] * b[bo + i]
+        i += 1
+    }
+    s
+}
 
 priv fn softmax_vec(b: [f32]) -> Vec<f32> {
     let m: f32 = std.f32.NEG_INFINITY
@@ -31,28 +74,73 @@ priv fn softmax_vec(b: [f32]) -> Vec<f32> {
     e
 }
 
-/// Rows of `x` (`rows` x l.n_in) times W^T plus bias, on all cores (blocks of 16 rows).
+/// Rows of `x` (`rows` x l.n_in) times W^T plus bias, on all cores.
+/// One preallocated output written in place by 16-row chunks (no
+/// per-block allocation, no merge copy). Inside a chunk, 4 rows share
+/// each weight vector load: for output o, the inner loop streams W[o]
+/// once into 4 f32x8 FMA accumulators, one per row, so W traffic and
+/// load count drop ~4x vs row-at-a-time; leftover rows use dot8.
 pub fn Linear.rows(l: Linear, x: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let nb = (rows + 15) / 16
-    let blocks: Vec<u64> = []
-    for b in 0u64..nb { blocks.push(b) }
-    let parts = std.tasks.par_map(blocks, |b| {
-        let r0 = b * 16
-        let r1 = if r0 + 16 < rows { r0 + 16 } else { rows }
-        let out: Vec<f32> = Vec.with_capacity((r1 - r0) * l.n_out)
-        for r in r0..r1 {
-            let xb = r * l.n_in
-            for o in 0u64..l.n_out {
-                let a: f32 = if l.b.len() > 0 { l.b[o] } else { 0.0 }
-                let wb = o * l.n_in
-                for i in 0u64..l.n_in { a += l.w[wb + i] * x[xb + i] }
-                out.push(a)
+    let y: Vec<f32> = Vec.filled(rows * l.n_out, 0.0f32)
+    if rows == 0 { return y }
+    let n_in = l.n_in
+    let n_out = l.n_out
+    let n8 = n_in / 8 * 8
+    let has_b = l.b.len() > 0
+    std.tasks.par_for_chunks_mut(mut y, 16 * n_out, |blk, mut out| {
+        let r0 = blk * 16
+        let nr = out.len() / n_out
+        let r: u64 = 0
+        while r + 4 <= nr {
+            let xb0 = (r0 + r) * n_in
+            let xb1 = xb0 + n_in
+            let xb2 = xb1 + n_in
+            let xb3 = xb2 + n_in
+            for o in 0u64..n_out {
+                let wb = o * n_in
+                let acc0 = std.simd.f32x8.splat(0.0)
+                let acc1 = std.simd.f32x8.splat(0.0)
+                let acc2 = std.simd.f32x8.splat(0.0)
+                let acc3 = std.simd.f32x8.splat(0.0)
+                let i: u64 = 0
+                while i < n8 {
+                    let wv = std.simd.f32x8.load_slice(l.w, wb + i)
+                    acc0 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, xb0 + i), acc0)
+                    acc1 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, xb1 + i), acc1)
+                    acc2 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, xb2 + i), acc2)
+                    acc3 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, xb3 + i), acc3)
+                    i += 8
+                }
+                let bias: f32 = if has_b { l.b[o] } else { 0.0 }
+                let s0 = bias + std.simd.f32x8.reduce_add(acc0)
+                let s1 = bias + std.simd.f32x8.reduce_add(acc1)
+                let s2 = bias + std.simd.f32x8.reduce_add(acc2)
+                let s3 = bias + std.simd.f32x8.reduce_add(acc3)
+                let j = n8
+                while j < n_in {
+                    let wv = l.w[wb + j]
+                    s0 += wv * x[xb0 + j]
+                    s1 += wv * x[xb1 + j]
+                    s2 += wv * x[xb2 + j]
+                    s3 += wv * x[xb3 + j]
+                    j += 1
+                }
+                out[r * n_out + o] = s0
+                out[(r + 1) * n_out + o] = s1
+                out[(r + 2) * n_out + o] = s2
+                out[(r + 3) * n_out + o] = s3
             }
+            r += 4
         }
-        out
+        while r < nr {
+            let xb = (r0 + r) * n_in
+            for o in 0u64..n_out {
+                let bias: f32 = if has_b { l.b[o] } else { 0.0 }
+                out[r * n_out + o] = bias + dot8(l.w, o * n_in, x, xb, n_in)
+            }
+            r += 1
+        }
     })
-    let y: Vec<f32> = Vec.with_capacity(rows * l.n_out)
-    for p in parts { for v in p { y.push(v) } }
     y
 }
 
@@ -62,42 +150,88 @@ pub struct BiasNorm { pub bias: Vec<f32>, pub scale: f32 }
 pub fn BiasNorm.apply(n: BiasNorm, mut x: Vec<f32>) {
     let d = n.bias.len()
     let rows = x.len() / d
+    let d8 = d / 8 * 8
     for r in 0u64..rows {
-        let ms: f32 = 0.0
-        for c in 0u64..d {
-            let v = x[r * d + c] - n.bias[c]
+        let xb = r * d
+        let acc = std.simd.f32x8.splat(0.0)
+        let c: u64 = 0
+        while c < d8 {
+            let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, xb + c), std.simd.f32x8.load_slice(n.bias, c))
+            acc = std.simd.f32x8.fma(v, v, acc)
+            c += 8
+        }
+        let ms = std.simd.f32x8.reduce_add(acc)
+        while c < d {
+            let v = x[xb + c] - n.bias[c]
             ms += v * v
+            c += 1
         }
         let s = n.scale / std.f32.sqrt(ms / d.to_f32())
-        for c in 0u64..d { x[r * d + c] = x[r * d + c] * s }
+        let sv = std.simd.f32x8.splat(s)
+        let c2: u64 = 0
+        while c2 < d8 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, xb + c2), sv), mut x, xb + c2)
+            c2 += 8
+        }
+        while c2 < d {
+            x[xb + c2] = x[xb + c2] * s
+            c2 += 1
+        }
     }
 }
 
 /// orig + (x - orig) * scale, per channel, into x.
 priv fn bypass(orig: [f32], mut x: Vec<f32>, scale: [f32]) {
     let d = scale.len()
+    if d % 8 == 0 {
+        let i: u64 = 0
+        while i + 8 <= x.len() {
+            let ov = std.simd.f32x8.load_slice(orig, i)
+            let xv = std.simd.f32x8.load_slice(x, i)
+            let sv = std.simd.f32x8.load_slice(scale, i % d)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.sub(xv, ov), sv, ov), mut x, i)
+            i += 8
+        }
+        return
+    }
     for i in 0u64..x.len() {
         let o = orig[i]
         x[i] = o + (x[i] - o) * scale[i % d]
     }
 }
 
-priv fn add_into(mut x: Vec<f32>, y: [f32]) { for i in 0u64..x.len() { x[i] += y[i] } }
+priv fn add_into(mut x: Vec<f32>, y: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut x, i)
+        i += 8
+    }
+    while i < x.len() {
+        x[i] += y[i]
+        i += 1
+    }
+}
 
-/// CompactRelPositionalEncoding of relative position v, into `dim` values.
-pub fn rel_pe(v: f32, dim: u64) -> Vec<f32> {
+/// CompactRelPositionalEncoding of relative position v, written into
+/// out[off..off+dim] (no per-position allocation).
+priv fn rel_pe_into(mut out: Vec<f32>, off: u64, v: f32, dim: u64) {
     let cl = std.f32.sqrt(dim.to_f32())
     let sg: f32 = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
     let xc = cl * sg * (std.f32.ln(std.f32.abs(v) + cl) - std.f32.ln(cl))
     let ls = dim.to_f32() / (2.0 * 3.14159265358979)
     let a = std.f32.atan(xc / ls)
-    let out: Vec<f32> = Vec.filled(dim, 0.0f32)
     for f in 0u64..(dim / 2) {
         let ang = a * (f + 1).to_f32()
-        out[2 * f] = std.f32.cos(ang)
-        out[2 * f + 1] = std.f32.sin(ang)
+        out[off + 2 * f] = std.f32.cos(ang)
+        out[off + 2 * f + 1] = std.f32.sin(ang)
     }
-    out[dim - 1] = 1.0
+    out[off + dim - 1] = 1.0
+}
+
+/// Allocating wrapper kept for the GPU encoder path.
+pub fn rel_pe(v: f32, dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(dim, 0.0f32)
+    rel_pe_into(mut out, 0, v, dim)
     out
 }
 
@@ -122,16 +256,16 @@ priv fn AttnWeights.apply(a: AttnWeights, x: [f32], t: u64, pe: [f32]) -> Vec<f3
     let qdim = h * qd
     let np = 2 * t - 1
     let p = a.pos.rows(pe, np)
-    let hs: Vec<u64> = []
-    for hh in 0u64..h { hs.push(hh) }
-    let per = std.tasks.par_map(hs, |hh| {
-        let out: Vec<f32> = Vec.filled(t * t, 0.0f32)
+    // One preallocated h x t x t buffer; each head fills its slice in place.
+    let all: Vec<f32> = Vec.filled(h * t * t, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut all, t * t, |hh, mut out| {
         for i in 0u64..t {
+            let qo = i * w + hh * qd
+            let po = i * w + 2 * qdim + hh * pd
             for j in 0u64..t {
-                let s: f32 = 0.0
-                for c in 0u64..qd { s += y[i * w + hh * qd + c] * y[j * w + qdim + hh * qd + c] }
+                let s = dot8(y, qo, y, j * w + qdim + hh * qd, qd)
                 let n = t - 1 - i + j
-                for c in 0u64..pd { s += y[i * w + 2 * qdim + hh * pd + c] * p[n * h * pd + hh * pd + c] }
+                for c in 0u64..pd { s += y[po + c] * p[n * h * pd + hh * pd + c] }
                 out[i * t + j] = s
             }
             let m: f32 = std.f32.NEG_INFINITY
@@ -142,27 +276,46 @@ priv fn AttnWeights.apply(a: AttnWeights, x: [f32], t: u64, pe: [f32]) -> Vec<f3
                 out[i * t + j] = e
                 z += e
             }
-            for j in 0u64..t { out[i * t + j] = out[i * t + j] / z }
+            let iz = 1.0 / z
+            for j in 0u64..t { out[i * t + j] = out[i * t + j] * iz }
         }
-        out
     })
-    let all: Vec<f32> = Vec.with_capacity(h * t * t)
-    for o in per { for v in o { all.push(v) } }
     all
 }
 
 /// out (t x heads*d): per head, weights (t x t) times values (t x heads*d, head slice).
-priv fn weighted(wts: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> {
+/// Parallel over 16-row chunks of out; inner channel loop is f32x8 FMA
+/// with the scalar weight splatted (d=12 leaves a 4-wide scalar tail).
+priv fn weighted(wts: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let vd = v.len() / t
-    let out: Vec<f32> = Vec.filled(t * heads * d, 0.0f32)
-    for hh in 0u64..heads {
-        for i in 0u64..t {
-            for j in 0u64..t {
-                let wt = wts[hh * t * t + i * t + j]
-                for c in 0u64..d { out[i * heads * d + hh * d + c] += wt * v[j * vd + hh * d + c] }
+    let rd = heads * d
+    let d8 = d / 8 * 8
+    let out: Vec<f32> = Vec.filled(t * rd, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, 16 * rd, |blk, mut chunk| {
+        let i0 = blk * 16
+        let nr = chunk.len() / rd
+        for ii in 0u64..nr {
+            let i = i0 + ii
+            for hh in 0u64..heads {
+                let ob = ii * rd + hh * d
+                for j in 0u64..t {
+                    let wt = wts[hh * t * t + i * t + j]
+                    let wv = std.simd.f32x8.splat(wt)
+                    let vb = j * vd + hh * d
+                    let c: u64 = 0
+                    while c < d8 {
+                        let acc = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(v, vb + c), std.simd.f32x8.load_slice(chunk, ob + c))
+                        std.simd.f32x8.store_slice(acc, mut chunk, ob + c)
+                        c += 8
+                    }
+                    while c < d {
+                        chunk[ob + c] += wt * v[vb + c]
+                        c += 1
+                    }
+                }
             }
         }
-    }
+    })
     out
 }
 
@@ -183,7 +336,7 @@ priv fn NonlinAttn.add_to(n: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) ne
     let z = n.inp.rows(x, t)
     let xs: Vec<f32> = Vec.filled(t * hid, 0.0f32)
     for i in 0u64..t {
-        for c in 0u64..hid { xs[i * hid + c] = z[i * 3 * hid + hid + c] * std.f32.tanh(z[i * 3 * hid + c]) }
+        for c in 0u64..hid { xs[i * hid + c] = z[i * 3 * hid + hid + c] * tanh_sat(z[i * 3 * hid + c]) }
     }
     let o = weighted(wts[0..t * t], 1, t, xs, hid)
     for i in 0u64..t {
@@ -193,8 +346,10 @@ priv fn NonlinAttn.add_to(n: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) ne
     add_into(mut x, y)
 }
 
-/// Convolution module; depthwise weights in PyTorch layout: causal [dim][half], chunkwise [dim][kernel],
-/// scale [2][dim][kernel].
+/// Convolution module; depthwise weights transposed at load from PyTorch
+/// layout (causal [dim][half], chunkwise [dim][kernel], scale [2][dim][kernel])
+/// to tap-major (causal [half][dim], chunkwise [kernel][dim], scale
+/// [2][kernel][dim]) so the channel loop is contiguous f32x8.
 pub struct ConvMod {
     pub inp: Linear
     pub causal_w: Vec<f32>
@@ -214,33 +369,65 @@ priv fn ConvMod.add_to(m: ConvMod, mut x: Vec<f32>, t: u64) needs { std.tasks.Ta
     let half = lp + 1
     let z = m.inp.rows(x, t)
     let g: Vec<f32> = Vec.filled(t * d, 0.0f32)
-    for i in 0u64..t {
-        for c in 0u64..d { g[i * d + c] = z[i * 2 * d + c] * sigmoid(z[i * 2 * d + d + c]) }
-    }
-    let yo: Vec<f32> = Vec.filled(t * d, 0.0f32)
-    for i in 0u64..t {
-        // edge scales of the chunkwise part
-        let has_l: bool = if t < k { true } else { i < k }
-        let has_r: bool = if t < k { true } else { i >= t - k }
-        let li = i
-        let ri = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0u64 }
-        for c in 0u64..d {
-            // causal part over lp zeros + g: tap u reads g[i + u - lp]
-            let a: f32 = m.causal_b[c]
-            for u in 0u64..half {
-                if i + u >= lp { a += m.causal_w[c * half + u] * g[(i + u - lp) * d + c] }
-            }
-            // chunkwise part: centred kernel, zero outside
-            let b: f32 = m.chunk_b[c]
-            for u in 0u64..k {
-                if i + u >= lp && i + u - lp < t { b += m.chunk_w[c * k + u] * g[(i + u - lp) * d + c] }
-            }
-            let sc: f32 = 1.0
-            if has_l { sc += m.scale[c * k + li] }
-            if has_r { sc += m.scale[d * k + c * k + ri] }
-            yo[i * d + c] = a + b * sc
+    std.tasks.par_for_chunks_mut(mut g, 16 * d, |blk, mut chunk| {
+        let i0 = blk * 16
+        let nr = chunk.len() / d
+        for ii in 0u64..nr {
+            let zb = (i0 + ii) * 2 * d
+            for c in 0u64..d { chunk[ii * d + c] = z[zb + c] * sigmoid(z[zb + d + c]) }
         }
-    }
+    })
+    let yo: Vec<f32> = Vec.filled(t * d, 0.0f32)
+    let d8 = d / 8 * 8
+    std.tasks.par_for_chunks_mut(mut yo, 16 * d, |blk, mut chunk| {
+        let i0 = blk * 16
+        let nr = chunk.len() / d
+        for ii in 0u64..nr {
+            let i = i0 + ii
+            // edge scales of the chunkwise part
+            let has_l: bool = if t < k { true } else { i < k }
+            let has_r: bool = if t < k { true } else { i >= t - k }
+            let li = i
+            let ri = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0u64 }
+            let c: u64 = 0
+            while c < d8 {
+                // causal part over lp zeros + g: tap u reads g[i + u - lp]
+                let acc_a = std.simd.f32x8.load_slice(m.causal_b, c)
+                for u in 0u64..half {
+                    if i + u >= lp {
+                        acc_a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(m.causal_w, u * d + c), std.simd.f32x8.load_slice(g, (i + u - lp) * d + c), acc_a)
+                    }
+                }
+                // chunkwise part: centred kernel, zero outside
+                let acc_b = std.simd.f32x8.load_slice(m.chunk_b, c)
+                for u in 0u64..k {
+                    if i + u >= lp && i + u - lp < t {
+                        acc_b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(m.chunk_w, u * d + c), std.simd.f32x8.load_slice(g, (i + u - lp) * d + c), acc_b)
+                    }
+                }
+                let sc = std.simd.f32x8.splat(1.0)
+                if has_l { sc = std.simd.f32x8.add(sc, std.simd.f32x8.load_slice(m.scale, li * d + c)) }
+                if has_r { sc = std.simd.f32x8.add(sc, std.simd.f32x8.load_slice(m.scale, k * d + ri * d + c)) }
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(acc_b, sc, acc_a), mut chunk, ii * d + c)
+                c += 8
+            }
+            while c < d {
+                let a: f32 = m.causal_b[c]
+                for u in 0u64..half {
+                    if i + u >= lp { a += m.causal_w[u * d + c] * g[(i + u - lp) * d + c] }
+                }
+                let b: f32 = m.chunk_b[c]
+                for u in 0u64..k {
+                    if i + u >= lp && i + u - lp < t { b += m.chunk_w[u * d + c] * g[(i + u - lp) * d + c] }
+                }
+                let sc: f32 = 1.0
+                if has_l { sc += m.scale[li * d + c] }
+                if has_r { sc += m.scale[k * d + ri * d + c] }
+                chunk[ii * d + c] = a + b * sc
+                c += 1
+            }
+        }
+    })
     swoosh_r(mut yo)
     let y = m.out.rows(yo, t)
     add_into(mut x, y)
@@ -296,10 +483,9 @@ priv fn downsample(x: [f32], t: u64, d: u64, w: [f32]) -> (Vec<f32>, u64) {
 
 priv fn run_layers(layers: [Layer], mut x: Vec<f32>, t: u64, pos_dim: u64) needs { std.tasks.Tasks } {
     let np = 2 * t - 1
-    let pe: Vec<f32> = Vec.with_capacity(np * pos_dim)
+    let pe: Vec<f32> = Vec.filled(np * pos_dim, 0.0f32)
     for n in 0u64..np {
-        let v = n.to_f32() - (t - 1).to_f32()
-        for e in rel_pe(v, pos_dim) { pe.push(e) }
+        rel_pe_into(mut pe, n * pos_dim, n.to_f32() - (t - 1).to_f32(), pos_dim)
     }
     for l in layers { l.forward(mut x, t, pe) }
 }
@@ -336,37 +522,37 @@ pub struct Embed {
     pub norm: BiasNorm
 }
 
-/// 3x3 convolution of a channels-last image (t x f x cin), PyTorch weight [cout][cin][3][3], no time
-/// padding, `pf` frequency padding, strides (st, sf), then swoosh_r.
+/// 3x3 convolution of a channels-last image (t x f x cin), weight transposed
+/// at load from PyTorch [cout][cin][3][3] to [cout][3][3][cin] so each tap
+/// is a contiguous dot8 over cin. No time padding, `pf` frequency padding,
+/// strides (st, sf), then swoosh_r. Output written in place by 16-row chunks.
 priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, w: [f32], b: [f32], st: u64, sf: u64, pf: u64) -> (Vec<f32>, u64, u64) needs { std.tasks.Tasks } {
     let cout = b.len()
     let to = (t - 3) / st + 1
     let fo = (f + 2 * pf - 3) / sf + 1
-    let rows: Vec<u64> = []
-    for i in 0u64..to { rows.push(i) }
-    let parts = std.tasks.par_map(rows, |i| {
-        let out: Vec<f32> = Vec.filled(fo * cout, 0.0f32)
-        for j in 0u64..fo {
-            for co in 0u64..cout {
-                let a: f32 = b[co]
-                for aa in 0u64..3 {
-                    let tt = i * st + aa
-                    for bb in 0u64..3 {
-                        let fp = j * sf + bb
-                        if fp < pf || fp - pf >= f { continue }
-                        let ff = fp - pf
-                        for ci in 0u64..cin {
-                            a += w[((co * cin + ci) * 3 + aa) * 3 + bb] * x[(tt * f + ff) * cin + ci]
+    let y: Vec<f32> = Vec.filled(to * fo * cout, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut y, 16 * fo * cout, |blk, mut chunk| {
+        let i0 = blk * 16
+        let nr = chunk.len() / (fo * cout)
+        for ii in 0u64..nr {
+            let i = i0 + ii
+            for j in 0u64..fo {
+                for co in 0u64..cout {
+                    let a: f32 = b[co]
+                    for aa in 0u64..3 {
+                        let tt = i * st + aa
+                        for bb in 0u64..3 {
+                            let fp = j * sf + bb
+                            if fp < pf || fp - pf >= f { continue }
+                            let ff = fp - pf
+                            a += dot8(w, ((co * 3 + aa) * 3 + bb) * cin, x, (tt * f + ff) * cin, cin)
                         }
                     }
+                    chunk[(ii * fo + j) * cout + co] = a
                 }
-                out[j * cout + co] = a
             }
         }
-        out
     })
-    let y: Vec<f32> = Vec.with_capacity(to * fo * cout)
-    for p in parts { for v in p { y.push(v) } }
     swoosh_r(mut y)
     (y, to, fo)
 }
@@ -379,42 +565,40 @@ priv fn Embed.forward(e: Embed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs {
     let (x1, t1, f1) = conv3(x0, t0, f0, 8, e.c1w, e.c1b, 2, 2, 0)
     let (x2, tc, _f2) = conv3(x1, t1, f1, 32, e.c2w, e.c2b, 1, 2, 0)
     let row = FW * C3
-    // ConvNeXt: depthwise 7x7 (zero padding 3 in time and frequency), pw1, swoosh_l, pw2, residual
+    // ConvNeXt: depthwise 7x7 (zero padding 3 in time and frequency), pw1, swoosh_l, pw2, residual.
+    // dw_w is transposed at load to [tap][channel], so channels are f32x8.
     let y: Vec<f32> = Vec.filled(tc * row, 0.0f32)
-    for i in 0u64..tc {
-        for f in 0u64..FW {
-            for c in 0u64..C3 {
-                let a: f32 = e.dw_b[c]
-                for dt in 0u64..7 {
-                    if i + dt < 3 || i + dt - 3 >= tc { continue }
-                    let ti = i + dt - 3
-                    for df in 0u64..7 {
-                        if f + df < 3 || f + df - 3 >= FW { continue }
-                        let ff = f + df - 3
-                        a += e.dw_w[c * 49 + dt * 7 + df] * x2[ti * row + ff * C3 + c]
+    std.tasks.par_for_chunks_mut(mut y, 8 * row, |blk, mut chunk| {
+        let i0 = blk * 8
+        let nr = chunk.len() / row
+        for ii in 0u64..nr {
+            let i = i0 + ii
+            for f in 0u64..FW {
+                let c: u64 = 0
+                while c < C3 {
+                    let acc = std.simd.f32x8.load_slice(e.dw_b, c)
+                    for dt in 0u64..7 {
+                        if i + dt < 3 || i + dt - 3 >= tc { continue }
+                        let ti = i + dt - 3
+                        for df in 0u64..7 {
+                            if f + df < 3 || f + df - 3 >= FW { continue }
+                            let ff = f + df - 3
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(e.dw_w, (dt * 7 + df) * C3 + c), std.simd.f32x8.load_slice(x2, ti * row + ff * C3 + c), acc)
+                        }
                     }
+                    std.simd.f32x8.store_slice(acc, mut chunk, ii * row + f * C3 + c)
+                    c += 8
                 }
-                y[i * row + f * C3 + c] = a
             }
         }
-    }
+    })
     let h = e.pw1.rows(y, tc * FW)
     swoosh_l(mut h)
     let z = e.pw2.rows(h, tc * FW)
     add_into(mut z, x2)
-    // out linear: PyTorch input order (c, f); activations are (f, c)
-    let d0 = e.out.n_out
-    let o: Vec<f32> = Vec.filled(tc * d0, 0.0f32)
-    for i in 0u64..tc {
-        for j in 0u64..d0 {
-            let a: f32 = e.out.b[j]
-            let wb = j * row
-            for f in 0u64..FW {
-                for c in 0u64..C3 { a += e.out.w[wb + c * FW + f] * z[i * row + f * C3 + c] }
-            }
-            o[i * d0 + j] = a
-        }
-    }
+    // Out linear: weight transposed at load from PyTorch input order (c, f)
+    // to activation order (f, c), so this is a plain Linear.rows.
+    let o = e.out.rows(z, tc)
     e.norm.apply(mut o)
     (o, tc)
 }
@@ -491,18 +675,55 @@ priv fn ff_of(mut t: Tzf, p: str) -> FeedForward fails { TzfError } {
     FeedForward { inp: lin(mut t, "$p.in_proj", true)?, out: lin(mut t, "$p.out_proj", true)? }
 }
 
+/// [rows][cols] -> [cols][rows], once at load.
+priv fn transpose(w: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(rows * cols, 0.0f32)
+    for r in 0u64..rows {
+        for c in 0u64..cols { out[c * rows + r] = w[r * cols + c] }
+    }
+    out
+}
+
 priv fn conv_of(mut t: Tzf, p: str, dim: u64, kernel: u64) -> ConvMod fails { TzfError } {
+    let half = kernel / 2 + 1
+    let causal = vec_of(mut t, "$p.depthwise_conv.causal_conv.weight")?
+    let chunk = vec_of(mut t, "$p.depthwise_conv.chunkwise_conv.weight")?
+    let scale = vec_of(mut t, "$p.depthwise_conv.chunkwise_conv_scale")?
+    // scale [2][dim][kernel] -> [2][kernel][dim]
+    let scale_t: Vec<f32> = Vec.filled(scale.len(), 0.0f32)
+    for s in 0u64..2 {
+        for c in 0u64..dim {
+            for u in 0u64..kernel { scale_t[s * kernel * dim + u * dim + c] = scale[s * dim * kernel + c * kernel + u] }
+        }
+    }
     ConvMod {
         inp: lin(mut t, "$p.in_proj", true)?,
-        causal_w: vec_of(mut t, "$p.depthwise_conv.causal_conv.weight")?,
+        causal_w: transpose(causal, dim, half),
         causal_b: vec_of(mut t, "$p.depthwise_conv.causal_conv.bias")?,
-        chunk_w: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv.weight")?,
+        chunk_w: transpose(chunk, dim, kernel),
         chunk_b: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv.bias")?,
-        scale: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv_scale")?,
+        scale: scale_t,
         out: lin(mut t, "$p.out_proj", true)?,
         dim: dim,
         kernel: kernel,
     }
+}
+
+/// Conv3 weight [cout][cin][3][3] -> [cout][3][3][cin].
+priv fn conv3_w(mut t: Tzf, k: str, cout: u64) -> Vec<f32> fails { TzfError } {
+    let w = vec_of(mut t, k)?
+    let cin = w.len() / (cout * 9)
+    let out: Vec<f32> = Vec.filled(w.len(), 0.0f32)
+    for co in 0u64..cout {
+        for ci in 0u64..cin {
+            for aa in 0u64..3 {
+                for bb in 0u64..3 {
+                    out[((co * 3 + aa) * 3 + bb) * cin + ci] = w[((co * cin + ci) * 3 + aa) * 3 + bb]
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn Encoder.load(mut t: Tzf) -> Encoder fails { TzfError } {
@@ -551,18 +772,32 @@ pub fn Encoder.load(mut t: Tzf) -> Encoder fails { TzfError } {
         let combine: Vec<f32> = if ds == 1 { [] } else { vec_of(mut t, "encoder.encoders.$s.out_combiner.bypass_scale")? }
         stacks.push(Stack { layers: layers, dim: dim, ds: ds, down: down, combine: combine })
     }
+    let c0b = vec_of(mut t, "encoder_embed.conv.0.bias")?
+    let c1b = vec_of(mut t, "encoder_embed.conv.4.bias")?
+    let c2b = vec_of(mut t, "encoder_embed.conv.7.bias")?
+    let dw_b = vec_of(mut t, "encoder_embed.convnext.depthwise_conv.bias")?
+    let dw_raw = vec_of(mut t, "encoder_embed.convnext.depthwise_conv.weight")?
+    let out_lin = lin(mut t, "encoder_embed.out", true)?
+    // Out weight rows are (c, f) in PyTorch order; activations are (f, c).
+    // Permute each row once here so forward is a plain Linear.rows.
+    let out_w: Vec<f32> = Vec.filled(out_lin.w.len(), 0.0f32)
+    for j in 0u64..out_lin.n_out {
+        for c in 0u64..C3 {
+            for f in 0u64..FW { out_w[j * FW * C3 + f * C3 + c] = out_lin.w[j * FW * C3 + c * FW + f] }
+        }
+    }
     let embed = Embed {
-        c0w: vec_of(mut t, "encoder_embed.conv.0.weight")?,
-        c0b: vec_of(mut t, "encoder_embed.conv.0.bias")?,
-        c1w: vec_of(mut t, "encoder_embed.conv.4.weight")?,
-        c1b: vec_of(mut t, "encoder_embed.conv.4.bias")?,
-        c2w: vec_of(mut t, "encoder_embed.conv.7.weight")?,
-        c2b: vec_of(mut t, "encoder_embed.conv.7.bias")?,
-        dw_w: vec_of(mut t, "encoder_embed.convnext.depthwise_conv.weight")?,
-        dw_b: vec_of(mut t, "encoder_embed.convnext.depthwise_conv.bias")?,
+        c0w: conv3_w(mut t, "encoder_embed.conv.0.weight", c0b.len())?,
+        c0b: c0b,
+        c1w: conv3_w(mut t, "encoder_embed.conv.4.weight", c1b.len())?,
+        c1b: c1b,
+        c2w: conv3_w(mut t, "encoder_embed.conv.7.weight", c2b.len())?,
+        c2b: c2b,
+        dw_w: transpose(dw_raw, dw_b.len(), 49),
+        dw_b: dw_b,
         pw1: lin(mut t, "encoder_embed.convnext.pointwise_conv1", true)?,
         pw2: lin(mut t, "encoder_embed.convnext.pointwise_conv2", true)?,
-        out: lin(mut t, "encoder_embed.out", true)?,
+        out: Linear { w: out_w, b: out_lin.b, n_out: out_lin.n_out, n_in: out_lin.n_in },
         norm: norm_of(mut t, "encoder_embed.out_norm")?,
     }
     let d0 = stacks[0].dim

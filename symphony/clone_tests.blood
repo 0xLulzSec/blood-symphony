@@ -61,3 +61,54 @@ test "analyze and resynthesize a known melody" {
     assert peak(out.clone()) > 0.1
     assert peak(out) <= 0.967
 }
+
+test "tempo autocorrelation finds 112 bpm beat" {
+    // Onset envelope at hop 1024/44100: strong beat every
+    // 60/112s, weaker eighth-note subdivisions, over ~18 seconds.
+    let hop_s: f64 = 1024.0 / 44100.0
+    let envelope: Vec<f64> = []
+    let i: u64 = 0
+    while i < 800 {
+        let t: f64 = i.to_f64() * hop_s
+        let beat_phase: f64 = t * 112.0 / 60.0
+        let eighth_phase: f64 = beat_phase * 2.0
+        let beat_dist: f64 = std.f64.abs(beat_phase - (beat_phase + 0.5).to_u64().to_f64())
+        let eighth_dist: f64 = std.f64.abs(eighth_phase - (eighth_phase + 0.5).to_u64().to_f64())
+        let v: f64 = 0.05
+        if beat_dist * 60.0 / 112.0 < hop_s * 0.6 { v = v + 1.0 }
+        else if eighth_dist * 60.0 / 112.0 / 2.0 < hop_s * 0.6 { v = v + 0.45 }
+        envelope.push(v)
+        i += 1
+    }
+    let bpm: f64 = estimate_tempo(envelope, hop_s)
+    assert std.f64.abs(bpm - 112.0) <= 2.0
+}
+
+test "melody separates from sustained chord pad" {
+    // Am pad (A3 C4 E4, sustained) under a plucked melody; the
+    // transcription should follow the melody, not interleave the
+    // chord tones between melody notes.
+    let mix = mix_new(4.5, 44100)
+    let pad = Adsr { attack: 0.08, decay: 0.3, sustain: 0.55, release: 0.5 }
+    add_chord(mut mix, 57, "min", 0.0, 4.2, 0.16, .Triangle, pad)
+    let pluck = Adsr { attack: 0.005, decay: 0.18, sustain: 0.35, release: 0.25 }
+    let melody: Vec<i64> = [69, 72, 76, 74, 72, 69, 67, 69]
+    let i: u64 = 0
+    while i < melody.len() {
+        add_note(mut mix, melody[i], i.to_f64() * 0.5, 0.45, 0.34,
+            .Sine, pluck.clone(), 0.0)
+        i += 1
+    }
+    normalize(mut mix)
+    let wav: WavData = parse_wav(render_wav(mix))
+    let analysis: Analysis = analyze(wav)
+    let found: u64 = 0
+    for want in melody {
+        for ev in analysis.events.clone() {
+            if ev.midi == want { found += 1; break }
+        }
+    }
+    assert found >= 6
+    // Few interleaved chord tones: not much more events than melody.
+    assert analysis.events.len() <= 13
+}

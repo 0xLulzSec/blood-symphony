@@ -1,0 +1,25 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "vena"
+      url: "https://github.com/0xLulzSec/vena.git"
+      version: "0.2.1"
+      commit: "03704c8da38b223bce3252af735594554db4f32a"
+      hash: "blake3:aec23e6a2d8a4a2c49f3b08b5b25f7ad8c6eee5e85d3ab49545676380f66cf20"
+      path: "vena"
+      caps: [.Clock, .Fs, .Net]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "vena_http"
+      url: "https://github.com/0xLulzSec/vena.git"
+      version: "0.1.0"
+      commit: "03704c8da38b223bce3252af735594554db4f32a"
+      hash: "blake3:f8e1b50587f79bd5f8fa5a1e87195ba5fd572ff5ff30a4dde42adbb7bc21cc51"
+      path: "vena-http"
+      deps: ["vena"]
+      caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+      allow_ffi: true
+    }
+  ]
+}

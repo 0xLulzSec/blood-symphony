@@ -1,22 +1,128 @@
 namespace clone
 
-// Blood Symphony clone CLI: analyze a WAV and resynthesize it.
+// Blood Symphony clone CLI: analyze a WAV and resynthesize it, or
+// convert between WAV and MIDI.
 //
 //   blood run clone.main -- input.wav output.wav
+//   blood run clone.main -- input.wav output.mid
+//   blood run clone.main -- input.wav output.wav output.mid
+//   blood run clone.main -- input.mid output.wav
 //
-// Prints detected tempo, chord root, note events and the transcribed
-// sequencer pattern, then writes the resynthesized WAV.
+// WAV input prints detected tempo, chord root, note events and the
+// transcribed sequencer pattern. MIDI export carries the melody,
+// chord pad, bass and drum tracks at the detected tempo; MIDI
+// import renders the song with Blood Symphony voices (channel 9 =
+// drums).
+
+priv fn is_midi(path: str) -> bool {
+    path.ends_with(".mid") || path.ends_with(".midi")
+}
+
+// The analysis as a multi-track MIDI song, mirroring what
+// resynthesize() plays: melody, chord pad, bass, drums.
+priv fn analysis_to_song(analysis: symphony.Analysis) -> symphony.MidiSong {
+    let bpm: f64 = analysis.bpm
+    let bar: f64 = 60.0 / bpm * 4.0
+    let step: f64 = 60.0 / bpm / 4.0
+    let root: i64 = 48 + analysis.root_pc
+    let bars: u64 = (analysis.duration / bar).to_u64() + 1
+    let chord_events: Vec<symphony.NoteEvent> = []
+    let bass_events: Vec<symphony.NoteEvent> = []
+    let drum_events: Vec<symphony.NoteEvent> = []
+    let b: u64 = 0
+    while b < bars {
+        let t: f64 = b.to_f64() * bar
+        for n in symphony.chord(root, analysis.quality.clone()) {
+            chord_events.push(symphony.NoteEvent {
+                midi: n, start: t, dur: bar * 0.95, vel: 0.45,
+            })
+        }
+        let bn: str = symphony.note_name(root - 12)
+        for ev in symphony.pattern_to_events(
+            "${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} .",
+            bpm, t, 0.7) {
+            bass_events.push(ev.clone())
+        }
+        // Four-on-the-floor kick, backbeat snare, offbeat hats.
+        let s: u64 = 0
+        while s < 16 {
+            let at: f64 = t + s.to_f64() * step
+            if s % 4 == 0 {
+                drum_events.push(symphony.NoteEvent {
+                    midi: 36, start: at, dur: 0.1, vel: 0.9,
+                })
+            }
+            if s == 4 || s == 12 {
+                drum_events.push(symphony.NoteEvent {
+                    midi: 38, start: at, dur: 0.1, vel: 0.7,
+                })
+            }
+            if s % 4 == 2 {
+                drum_events.push(symphony.NoteEvent {
+                    midi: 42, start: at, dur: 0.05, vel: 0.45,
+                })
+            }
+            s += 1
+        }
+        b += 1
+    }
+    symphony.MidiSong {
+        format: 1, bpm, ppq: 480,
+        tracks: [
+            symphony.MidiTrack {
+                name: "melody", channel: 0, program: 0,
+                events: analysis.events.clone(),
+            },
+            symphony.MidiTrack {
+                name: "chords", channel: 1, program: 0,
+                events: chord_events,
+            },
+            symphony.MidiTrack {
+                name: "bass", channel: 2, program: 33,
+                events: bass_events,
+            },
+            symphony.MidiTrack {
+                name: "drums", channel: 9, program: -1,
+                events: drum_events,
+            },
+        ],
+    }
+}
 
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
         if args.len() < 2 {
-            std.sys.Stdio.eprintln("usage: blood run clone.main -- input.wav output.wav")
+            std.sys.Stdio.eprintln("usage: blood run clone.main -- input.wav output.wav [output.mid]")
+            std.sys.Stdio.eprintln("       blood run clone.main -- input.wav output.mid")
+            std.sys.Stdio.eprintln("       blood run clone.main -- input.mid output.wav")
             return
         }
         let input: str = args[0].clone()
         let output: str = args[1].clone()
-        let analysis: symphony.Analysis = symphony.clone_file(input.clone(), output.clone())
+        if is_midi(input.clone()) {
+            // MIDI import: render with Blood Symphony voices.
+            let song: symphony.MidiSong = symphony.read_midi(input.clone())
+            let seconds: f64 = symphony.midi_duration(song.clone())
+            let mix: symphony.Mix = symphony.render_midi(song.clone(), 44100)
+            symphony.write_wav(output.clone(), mix)
+            std.sys.Stdio.eprintln("clone: ${input} -> ${output}")
+            std.sys.Stdio.eprintln("  format ${song.format}, tempo ${song.bpm} BPM, tracks ${song.tracks.len()}, notes ${symphony.midi_events(song).len()}, duration ${seconds}s")
+            return
+        }
+        let analysis: symphony.Analysis = if is_midi(output.clone()) {
+            // WAV -> MIDI only: analyze without resynthesizing.
+            let wav: symphony.WavData = symphony.read_wav(input.clone())
+            symphony.analyze(wav)
+        } else {
+            symphony.clone_file(input.clone(), output.clone())
+        }
+        if is_midi(output.clone()) {
+            symphony.write_midi(output.clone(), analysis_to_song(analysis.clone()))
+        } else if args.len() > 2 && is_midi(args[2].clone()) {
+            symphony.write_midi(args[2].clone(), analysis_to_song(analysis.clone()))
+            std.sys.Stdio.eprintln("clone: also wrote MIDI ${args[2]}")
+        }
         let root_name: str = symphony.note_name(60 + analysis.root_pc)
         std.sys.Stdio.eprintln("clone: ${input} -> ${output}")
         std.sys.Stdio.eprintln("  duration ${analysis.duration}s, tempo ${analysis.bpm} BPM, chord root ${root_name} ${analysis.quality}")
