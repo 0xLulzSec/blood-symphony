@@ -8,9 +8,10 @@ rendered to 16-bit stereo WAV by one native binary.
 ## Quick start
 
 ```sh
-blood test                 # 4/4 tests
+blood test                 # 7/7 tests
 blood run demo.main        # renders demo.wav (18.6s demo song)
 blood run demo.main -- out.wav
+blood run clone.main -- input.wav output.wav   # analyze + resynthesize
 ```
 
 The demo song is an 8-bar Am–F–C–G loop at 112 BPM: pad chords,
@@ -33,6 +34,13 @@ delay and reverb.
 - **Mixing** — stereo pan per voice, peak detection, normalize to
   -0.3 dBFS so renders never clip
 - **Output** — 16-bit stereo PCM WAV at any sample rate
+- **Clone (analysis + resynthesis)** — reads 16-bit PCM WAV, radix-2
+  FFT per frame, dominant melody note per frame (harmonic-scored,
+  high-passed, mode-smoothed), onset/tempo estimate, chord root from
+  bass-range chroma, transcription to a 16th-note sequencer pattern,
+  then resynthesis with Blood Symphony oscillators/envelopes/drums.
+  This clones melody and structure, not a singer's voice or the
+  original timbre; dense mixes interleave some chord tones
 
 ## Example
 
@@ -73,7 +81,12 @@ symphony/           the synthesis library (namespace symphony)
   lib.blood         oscillators, ADSR, drums, filters, effects,
                     sequencer, WAV renderer
   lib_tests.blood   frequency/envelope/WAV/clipping tests
+  clone.blood       WAV reader, FFT, note/onset/tempo/chord analysis,
+                    transcription, resynthesis
+  clone_tests.blood FFT/dominant-note/analyze-resynthesize tests
 demo/               demo song CLI (namespace demo)
+clone/              clone CLI (namespace clone)
+clone.wav           resynthesis of demo.wav (regenerate with clone.main)
 demo.wav            rendered demo (regenerate with blood run demo.main)
 ```
 

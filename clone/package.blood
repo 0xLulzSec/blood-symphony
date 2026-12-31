@@ -1,0 +1,11 @@
+Package {
+    name: "clone"
+    version: "0.1.0"
+    entry: "clone.main"
+    ffi: Ffi {}
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "symphony", source: .Path { path: "../symphony" }, caps: [.Fs, .Stdio] }
+    ]
+}

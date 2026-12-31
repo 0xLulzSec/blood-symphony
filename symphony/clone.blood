@@ -1,0 +1,399 @@
+namespace symphony
+
+// Blood Symphony clone — analysis + resynthesis in pure Blood.
+// Reads 16-bit PCM WAV, runs a radix-2 FFT per frame, detects the
+// dominant melody note, onsets/tempo and chord root, transcribes to
+// a sequencer pattern, then resynthesizes with Blood Symphony
+// oscillators, envelopes and drums. This clones melody/structure,
+// not a singer's voice or the original recording's timbre.
+
+pub struct WavData {
+    pub sample_rate: u64 = 44100,
+    pub channels: u64 = 1,
+    pub mono: Vec<f64> = [],
+}
+
+pub struct NoteEvent {
+    pub midi: i64 = 60,
+    pub start: f64 = 0.0,
+    pub dur: f64 = 0.25,
+    pub vel: f64 = 0.5,
+}
+
+pub struct Analysis {
+    pub bpm: f64 = 120.0,
+    pub root_pc: i64 = 9,
+    pub quality: str = "min",
+    pub duration: f64 = 0.0,
+    pub events: Vec<NoteEvent> = [],
+    pub onsets: Vec<f64> = [],
+    pub pattern: str = "",
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1].to_u64() * 256u64
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1].to_u64() * 256u64
+        + b[at + 2].to_u64() * 65536u64 + b[at + 3].to_u64() * 16777216u64
+}
+
+priv fn tag_at(b: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > b.len() { return false }
+    let t: Vec<u8> = std.bytes.of_str(tag)
+    b[at] == t[0] && b[at + 1] == t[1] && b[at + 2] == t[2] && b[at + 3] == t[3]
+}
+
+// Parse 16-bit PCM WAV (mono or stereo), mixed down to mono f64.
+pub fn parse_wav(b: Vec<u8>) -> WavData {
+    let out = WavData {}
+    if b.len() < 44 || !tag_at(b, 0, "RIFF") || !tag_at(b, 8, "WAVE") {
+        return move out
+    }
+    let channels: u64 = 1
+    let sample_rate: u64 = 44100
+    let bits: u64 = 16
+    let data_at: u64 = 0
+    let data_len: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= b.len() {
+        let size: u64 = u32_at(b, pos + 4)
+        if tag_at(b, pos, "fmt ") && pos + 8 + 16 <= b.len() {
+            channels = u16_at(b, pos + 10)
+            sample_rate = u32_at(b, pos + 12)
+            bits = u16_at(b, pos + 22)
+        } else if tag_at(b, pos, "data") {
+            data_at = pos + 8
+            data_len = size
+            break
+        }
+        pos = pos + 8 + size + (size % 2u64)
+    }
+    if data_at == 0 || bits != 16 || channels == 0 { return move out }
+    let frame_bytes: u64 = channels * 2u64
+    let frames: u64 = data_len / frame_bytes
+    let mono: Vec<f64> = []
+    let i: u64 = 0
+    while i < frames {
+        let sum: f64 = 0.0
+        let ch: u64 = 0
+        while ch < channels {
+            let at: u64 = data_at + i * frame_bytes + ch * 2u64
+            if at + 1 >= b.len() { break }
+            let u: i64 = u16_at(b, at).to_i64()
+            let s: i64 = if u >= 32768 { u - 65536 } else { u }
+            sum = sum + s.to_f64() / 32768.0
+            ch += 1
+        }
+        mono.push(sum / channels.to_f64())
+        i += 1
+    }
+    WavData { sample_rate, channels, mono: move mono }
+}
+
+pub fn read_wav(path: str) -> WavData needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut data)? } catch { _ => return WavData {} }
+    parse_wav(data.into_vec())
+}
+
+priv fn is_pow2(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+// Radix-2 FFT magnitudes (Hann windowed), input truncated/padded to
+// the largest power of two <= 4096 that fits, minimum 256.
+pub fn fft_magnitudes(samples: Vec<f64>) -> Vec<f64> {
+    let n: u64 = 256
+    while n * 2 <= samples.len() && n < 4096 { n = n * 2 }
+    let re: Vec<f64> = []
+    let im: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        let w: f64 = 0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / (n - 1).to_f64())
+        re.push(if i < samples.len() { samples[i] * w } else { 0.0 })
+        im.push(0.0)
+        i += 1
+    }
+    // Bit reversal.
+    let j: u64 = 0
+    i = 1
+    while i < n {
+        let bit: u64 = n / 2
+        while (j & bit) != 0 { j = j ^ bit; bit = bit / 2 }
+        j = j | bit
+        if i < j {
+            let tr: f64 = re[i]; re[i] = re[j]; re[j] = tr
+            let ti: f64 = im[i]; im[i] = im[j]; im[j] = ti
+        }
+        i += 1
+    }
+    // Iterative butterflies.
+    let len: u64 = 2
+    while len <= n {
+        let ang: f64 = -6.283185307179586 / len.to_f64()
+        let wr: f64 = std.f64.cos(ang)
+        let wi: f64 = std.f64.sin(ang)
+        let base: u64 = 0
+        while base < n {
+            let cwr: f64 = 1.0
+            let cwi: f64 = 0.0
+            let k: u64 = 0
+            while k < len / 2 {
+                let a: u64 = base + k
+                let bidx: u64 = base + k + len / 2
+                let vr: f64 = re[bidx] * cwr - im[bidx] * cwi
+                let vi: f64 = re[bidx] * cwi + im[bidx] * cwr
+                re[bidx] = re[a] - vr
+                im[bidx] = im[a] - vi
+                re[a] = re[a] + vr
+                im[a] = im[a] + vi
+                let nwr: f64 = cwr * wr - cwi * wi
+                cwi = cwr * wi + cwi * wr
+                cwr = nwr
+                k += 1
+            }
+            base = base + len
+        }
+        len = len * 2
+    }
+    let mags: Vec<f64> = []
+    i = 0
+    while i < n / 2 {
+        mags.push(std.f64.sqrt(re[i] * re[i] + im[i] * im[i]) / n.to_f64())
+        i += 1
+    }
+    move mags
+}
+
+pub fn freq_to_midi(freq: f64) -> i64 {
+    if freq <= 0.0 { return -1 }
+    (69.0 + 12.0 * std.f64.log2(freq / 440.0) + 0.5).to_i64()
+}
+
+pub fn note_name(midi: i64) -> str {
+    let names: Vec<str> = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let pc: i64 = ((midi % 12) + 12) % 12
+    let octave: i64 = midi / 12 - 1
+    "${names[pc.to_u64()].clone()}${octave}"
+}
+
+priv fn mag_at(mags: [f64], freq: f64, sample_rate: u64, fft_n: u64) -> f64 {
+    let bin: i64 = (freq * fft_n.to_f64() / sample_rate.to_f64() + 0.5).to_i64()
+    if bin < 0 || bin.to_u64() >= mags.len() { return 0.0 }
+    mags[bin.to_u64()]
+}
+
+// Dominant melody note in a frame: harmonic-summed score over the
+// melody range, lightly biased upward so bass/chord roots below the
+// melody do not win. Returns -1 for silence.
+pub fn dominant_midi(mags: [f64], sample_rate: u64, fft_n: u64) -> i64 {
+    let best_midi: i64 = -1
+    let best_score: f64 = 0.004
+    let midi: i64 = 60
+    while midi <= 88 {
+        let f: f64 = note_freq(midi)
+        let score: f64 = (mag_at(mags, f, sample_rate, fft_n)
+            + 0.1 * mag_at(mags, f * 2.0, sample_rate, fft_n))
+            * (1.0 + (midi - 60).to_f64() * 0.02)
+        if score > best_score { best_score = score; best_midi = midi }
+        midi += 1
+    }
+    best_midi
+}
+
+priv fn median_f64(values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let sorted: Vec<f64> = values.clone()
+    let i: u64 = 1
+    while i < sorted.len() {
+        let v: f64 = sorted[i]
+        let j: u64 = i
+        while j > 0 && sorted[j - 1] > v { sorted[j] = sorted[j - 1]; j -= 1 }
+        sorted[j] = v
+        i += 1
+    }
+    sorted[sorted.len() / 2]
+}
+
+// Full analysis: dominant note per frame, onsets from spectral/energy
+// flux, tempo from inter-onset intervals, chord root from chroma.
+pub fn analyze(wav: WavData) -> Analysis {
+    let sr: u64 = wav.sample_rate
+    let duration: f64 = wav.mono.len().to_f64() / sr.to_f64()
+    let frame: u64 = 4096
+    let hop: u64 = 1024
+    let hop_s: f64 = hop.to_f64() / sr.to_f64()
+    let frame_notes: Vec<i64> = []
+    let energies: Vec<f64> = []
+    let chroma: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let melody_src: Vec<f64> = wav.mono.clone()
+    highpass(mut melody_src, 280.0, sr)
+    let pos: u64 = 0
+    while pos + frame <= wav.mono.len() {
+        let slice: Vec<f64> = []
+        let i: u64 = 0
+        let energy: f64 = 0.0
+        while i < frame {
+            let v: f64 = wav.mono[pos + i]
+            slice.push(melody_src[pos + i])
+            energy = energy + v * v
+            i += 1
+        }
+        energies.push(std.f64.sqrt(energy / frame.to_f64()))
+        let mags: Vec<f64> = fft_magnitudes(slice)
+        frame_notes.push(dominant_midi(mags, sr, frame))
+        // Chroma over the harmony range for chord-root detection.
+        let midi: i64 = 33
+        while midi <= 57 {
+            let pc: u64 = (((midi % 12) + 12) % 12).to_u64()
+            chroma[pc] = chroma[pc] + mag_at(mags, note_freq(midi), sr, frame)
+            midi += 1
+        }
+        pos = pos + hop
+    }
+
+    // Onsets: energy flux peaks.
+    let onsets: Vec<f64> = []
+    let f: u64 = 2
+    while f + 1 < energies.len() {
+        let flux: f64 = energies[f] - energies[f - 1]
+        let prev_flux: f64 = energies[f - 1] - energies[f - 2]
+        if flux > 0.02 && flux >= prev_flux && energies[f] > 0.03 {
+            let t: f64 = f.to_f64() * hop_s
+            if onsets.is_empty() || t - onsets[onsets.len() - 1] > 0.12 {
+                onsets.push(t)
+            }
+        }
+        f += 1
+    }
+    // Tempo: median inter-onset interval folded into 70..160 BPM
+    // (onsets typically land on eighth notes, so double when slow).
+    let bpm: f64 = 120.0
+    if onsets.len() > 4 {
+        let intervals: Vec<f64> = []
+        let i: u64 = 1
+        while i < onsets.len() {
+            let d: f64 = onsets[i] - onsets[i - 1]
+            if d > 0.15 && d < 1.2 { intervals.push(d) }
+            i += 1
+        }
+        let med: f64 = median_f64(intervals)
+        if med > 0.0 {
+            bpm = 60.0 / med
+            while bpm < 70.0 { bpm = bpm * 2.0 }
+            while bpm > 160.0 { bpm = bpm / 2.0 }
+        }
+    }
+
+    // Chord root: strongest pitch class; minor if minor third wins.
+    let root_pc: i64 = 0
+    let best: f64 = -1.0
+    let pc: u64 = 0
+    while pc < 12 {
+        if chroma[pc] > best { best = chroma[pc]; root_pc = pc.to_i64() }
+        pc += 1
+    }
+    let minor_third: f64 = chroma[((root_pc + 3) % 12).to_u64()]
+    let major_third: f64 = chroma[((root_pc + 4) % 12).to_u64()]
+    let quality: str = if minor_third > major_third { "min" } else { "maj" }
+
+    // Mode-filter frame notes (window 5) to drop chord-tone flicker.
+    let smoothed: Vec<i64> = []
+    let fi: u64 = 0
+    while fi < frame_notes.len() {
+        let best_note: i64 = frame_notes[fi]
+        let best_count: u64 = 0
+        let a: u64 = if fi >= 2 { fi - 2 } else { 0 }
+        while a < frame_notes.len() && a <= fi + 2 {
+            let count: u64 = 0
+            let bidx: u64 = if fi >= 2 { fi - 2 } else { 0 }
+            while bidx < frame_notes.len() && bidx <= fi + 2 {
+                if frame_notes[bidx] == frame_notes[a] { count += 1 }
+                bidx += 1
+            }
+            if count > best_count { best_count = count; best_note = frame_notes[a] }
+            a += 1
+        }
+        smoothed.push(best_note)
+        fi += 1
+    }
+
+    // Merge consecutive frames of the same note into events.
+    let events: Vec<NoteEvent> = []
+    let idx: u64 = 0
+    while idx < smoothed.len() {
+        let midi: i64 = smoothed[idx]
+        if midi < 0 { idx += 1; continue }
+        let start_idx: u64 = idx
+        while idx < smoothed.len() && smoothed[idx] == midi { idx += 1 }
+        let dur: f64 = (idx - start_idx).to_f64() * hop_s
+        if dur >= 0.07 {
+            events.push(NoteEvent {
+                midi, start: start_idx.to_f64() * hop_s, dur, vel: 0.5,
+            })
+        }
+    }
+
+    // Transcribe to a 16th-note sequencer pattern at the detected BPM.
+    let step: f64 = 60.0 / bpm / 4.0
+    let steps: u64 = (duration / step).to_u64()
+    let pattern: str = ""
+    let s: u64 = 0
+    while s < steps {
+        let t: f64 = s.to_f64() * step
+        let tok: str = "."
+        for ev in events {
+            if std.f64.abs(ev.start - t) < step * 0.6 { tok = note_name(ev.midi); break }
+        }
+        pattern = if s == 0 { tok.clone() } else { "${pattern} ${tok}" }
+        s += 1
+    }
+
+    Analysis {
+        bpm, root_pc, quality, duration,
+        events: move events, onsets: move onsets, pattern,
+    }
+}
+
+// Resynthesize the analysis: melody events, chord pad + bass on the
+// detected root, drums on the detected tempo grid.
+pub fn resynthesize(analysis: Analysis, sample_rate: u64) -> Mix {
+    let mix = mix_new(analysis.duration + 1.0, sample_rate)
+    let bpm: f64 = analysis.bpm
+    let bar: f64 = 60.0 / bpm * 4.0
+    let pad = Adsr { attack: 0.08, decay: 0.3, sustain: 0.55, release: 0.5 }
+    let pluck = Adsr { attack: 0.005, decay: 0.18, sustain: 0.35, release: 0.25 }
+    let root: i64 = 48 + analysis.root_pc
+    let bars: u64 = (analysis.duration / bar).to_u64() + 1
+    let b: u64 = 0
+    while b < bars {
+        let t: f64 = b.to_f64() * bar
+        add_chord(mut mix, root, analysis.quality.clone(), t, bar * 0.95, 0.13, .Triangle, pad.clone())
+        let bn: str = note_name(root - 12)
+        seq_notes(mut mix, "${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} . ${bn} .",
+            bpm, t, 0.36, .Saw, pluck.clone(), 0.0)
+        seq_drums(mut mix, "x . . . x . . . x . . . x . . .", bpm, t, "kick", 0.8)
+        seq_drums(mut mix, ". . . . x . . . . . . . x . . .", bpm, t, "snare", 0.5)
+        seq_drums(mut mix, ". . x . . . x . . . x . . . x .", bpm, t, "hat", 0.3)
+        b += 1
+    }
+    for ev in analysis.events {
+        add_note(mut mix, ev.midi, ev.start, ev.dur * 1.15, 0.34, .Sine, pluck.clone(), 0.0)
+    }
+    delay(mut mix, 60.0 / bpm * 0.75, 0.35, 0.2)
+    reverb(mut mix, 0.15)
+    normalize(mut mix)
+    move mix
+}
+
+// Clone a WAV file: analyze, resynthesize, write. Returns analysis.
+pub fn clone_file(input: str, output: str) -> Analysis needs { std.sys.Fs } {
+    let wav: WavData = read_wav(input)
+    let sr: u64 = wav.sample_rate
+    let analysis: Analysis = analyze(wav)
+    let mix: Mix = resynthesize(analysis.clone(), sr)
+    write_wav(output, mix)
+    move analysis
+}
