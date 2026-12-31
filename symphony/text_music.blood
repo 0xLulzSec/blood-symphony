@@ -1,0 +1,331 @@
+namespace symphony
+
+// Blood Symphony text -> music: a deterministic mapping from words to
+// a small song. The same text always renders the same song; different
+// text (almost) always renders a different one. No randomness, no
+// clock, no samples — the plan below is a pure function of the text,
+// and the render is a pure function of the plan.
+//
+// Mapping:
+//   hash     FNV-1a 64 over the normalized text (lowercase a-z0-9,
+//            words separated by one space; punctuation is dropped)
+//   bpm      90 + hash % 31                     (90..120)
+//   chords   one of four A-minor progressions, chosen by hash bits,
+//            one chord per bar: Am-F-C-G / Am-G-F-G / Dm-Am-F-G /
+//            Am-Em-F-G
+//   melody   A minor pentatonic. One note per vowel (syllable-ish;
+//            a word with no vowel gets one note). The letters around
+//            the vowel walk the scale degree by -2..+2 (reflected at
+//            the edges), so spelling shapes the contour. Note length
+//            grows with word length: 2 sixteenths for short words,
+//            3 from 5 letters, 4 from 10 — long words, long notes.
+//            Two sixteenths of rest separate words. The phrase is
+//            repeated (degree-shifted +1 / 0 / -1 per repeat) or
+//            truncated to fill 4..8 bars of 16 sixteenths.
+//   bass     chord root on the beat (eighth-note feel, written as
+//            note + sustain + rests), fifth/octave at the bar's end
+//   drums    kick template + hat density chosen by hash bits, snare
+//            backbeat with a hash-chosen ghost, hat accents where
+//            words start, snare fill in the last bar
+//
+// Patterns are space-separated sixteenth-note tokens: a note name
+// starts a note, "-" sustains it, "." is a rest, "x" is a drum hit.
+
+pub struct TextMusic {
+    pub hash: u64 = 0,
+    pub bpm: f64 = 100.0,
+    pub bars: u64 = 4,
+    pub chords: str = "",
+    pub chord_roots: Vec<i64> = [],
+    pub chord_qualities: Vec<str> = [],
+    pub melody: str = "",
+    pub bass: str = "",
+    pub kick: str = "",
+    pub snare: str = "",
+    pub hat: str = "",
+}
+
+// Lowercase a-z0-9 words; every other byte is a separator. (ASCII
+// only: accented letters split words, which is fine for a hash.)
+priv fn text_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur: str = ""
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for b in std.bytes.of_str(text) {
+        let c: u64 = b.to_u64()
+        if c >= 65 && c <= 90 { c += 32 }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            let idx: u64 = if c >= 97 { c - 97 } else { c - 48 + 26 }
+            cur.push(alphabet[idx..idx + 1])
+        } else if cur.len() > 0 {
+            words.push(cur.clone())
+            cur = ""
+        }
+    }
+    if cur.len() > 0 { words.push(cur) }
+    move words
+}
+
+// FNV-1a 64 over the normalized text ("word word word").
+pub fn text_hash(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let words: Vec<str> = text_words(text)
+    let wi: u64 = 0
+    for w in words {
+        if wi > 0 {
+            h = (h ^ 32u64).wrapping_mul(1099511628211u64)
+        }
+        for b in std.bytes.of_str(w) {
+            h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+        }
+        wi += 1
+    }
+    h
+}
+
+pub fn text_bpm(text: str) -> f64 {
+    (90u64 + text_hash(text) % 31u64).to_f64()
+}
+
+priv fn is_vowel(c: u64) -> bool {
+    c == 97 || c == 101 || c == 105 || c == 111 || c == 117
+}
+
+// (names, roots, qualities) for one of the four progressions.
+priv fn progression(idx: u64) -> (Vec<str>, Vec<i64>, Vec<str>) {
+    match idx % 4u64 {
+        1u64 => (["Am", "G", "F", "G"], [57, 55, 53, 55], ["min", "maj", "maj", "maj"]),
+        2u64 => (["Dm", "Am", "F", "G"], [50, 57, 53, 55], ["min", "min", "maj", "maj"]),
+        3u64 => (["Am", "Em", "F", "G"], [57, 52, 53, 55], ["min", "min", "maj", "maj"]),
+        _ => (["Am", "F", "C", "G"], [57, 53, 48, 55], ["min", "maj", "maj", "maj"]),
+    }
+}
+
+priv fn join_tokens(tokens: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    for tok in tokens {
+        if i > 0 { out.push(" ") }
+        out.push(tok)
+        i += 1
+    }
+    out
+}
+
+// The full deterministic plan for a text. Pure: no I/O.
+pub fn text_music_plan(text: str) -> TextMusic {
+    let hash: u64 = text_hash(text)
+    let bpm: f64 = (90u64 + hash % 31u64).to_f64()
+    let words: Vec<str> = text_words(text)
+    if words.is_empty() { words.push("diam") }
+
+    // --- melody degrees: >=0 degree, -1 rest, -2 sustain ----------
+    // A minor pentatonic A3..E5: 57 60 62 64 67 69 72 74 76
+    let scale_notes: Vec<i64> = []
+    for n in scale(57, "minor_pentatonic") { scale_notes.push(n) }
+    for n in scale(69, "minor_pentatonic") {
+        if n > 69 && n <= 76 { scale_notes.push(n) }
+    }
+    let top: i64 = scale_notes.len().to_i64() - 1
+    let degree: i64 = 3 + ((hash >> 16u64) % 3u64).to_i64()
+    let phrase: Vec<i64> = []
+    let word_starts: Vec<u64> = []
+    for w in words {
+        word_starts.push(phrase.len())
+        let bytes: Vec<u8> = std.bytes.of_str(w)
+        let dur_steps: u64 = 2u64 + std.num.min(2u64, w.len() / 5u64)
+        let notes: u64 = 0
+        let i: u64 = 0
+        while i < bytes.len() {
+            let c: u64 = bytes[i].to_u64()
+            if is_vowel(c) {
+                let onset: u64 = if i > 0 { bytes[i - 1].to_u64() } else { c }
+                let delta: i64 = ((onset + c) % 5u64).to_i64() - 2
+                degree += delta
+                if degree < 0 { degree = -degree }
+                if degree > top { degree = 2 * top - degree }
+                if degree < 0 { degree = 0 }
+                if degree > top { degree = top }
+                phrase.push(degree)
+                let s: u64 = 1
+                while s < dur_steps { phrase.push(-2); s += 1 }
+                notes += 1
+            }
+            i += 1
+        }
+        if notes == 0 {
+            // No vowel: one note from the whole word's letters.
+            let sum: u64 = 0
+            for b in bytes { sum += b.to_u64() }
+            degree = (sum % scale_notes.len()).to_i64()
+            phrase.push(degree)
+            let s: u64 = 1
+            while s < dur_steps { phrase.push(-2); s += 1 }
+        }
+        phrase.push(-1)
+        phrase.push(-1)
+    }
+
+    // Fill 4..8 bars: repeat the phrase degree-shifted, or truncate.
+    let bars: u64 = std.num.min(8u64, std.num.max(4u64, (phrase.len() + 15u64) / 16u64))
+    let target: u64 = bars * 16u64
+    let shifts: Vec<i64> = [0, 1, 0, -1]
+    let melody_tokens: Vec<str> = []
+    let pos: u64 = 0
+    while pos < target {
+        let cycle: u64 = pos / phrase.len()
+        let cell: i64 = phrase[pos % phrase.len()]
+        if cell == -1 {
+            melody_tokens.push(".")
+        } else if cell == -2 {
+            melody_tokens.push("-")
+        } else {
+            let d: i64 = std.num.max(0, std.num.min(top, cell + shifts[cycle % 4u64]))
+            melody_tokens.push(note_name(scale_notes[d.to_u64()]))
+        }
+        pos += 1
+    }
+    if melody_tokens[target - 1] == "-" { melody_tokens[target - 1] = "." }
+
+    // --- chords + bass, one chord per bar -------------------------
+    let (names, roots, qualities) = progression((hash >> 8u64) % 4u64)
+    let chords: str = ""
+    let chord_roots: Vec<i64> = []
+    let chord_qualities: Vec<str> = []
+    let bass_tokens: Vec<str> = []
+    let bar: u64 = 0
+    while bar < bars {
+        let ci: u64 = bar % 4u64
+        if bar > 0 { chords.push("-") }
+        chords.push(names[ci].clone())
+        chord_roots.push(roots[ci])
+        chord_qualities.push(qualities[ci].clone())
+        let root_bass: i64 = if roots[ci] < 52 { roots[ci] - 12 } else { roots[ci] - 24 }
+        let tail: i64 = if ((hash >> (20u64 + bar)) & 1u64) == 1u64 {
+            root_bass + 12
+        } else {
+            root_bass + 7
+        }
+        let cells: Vec<i64> = [
+            root_bass, -2, -1, -1, root_bass, -2, -1, -1,
+            root_bass, -2, -1, -1, tail, -2, -1, -1,
+        ]
+        for cell in cells {
+            if cell == -1 { bass_tokens.push(".") }
+            else if cell == -2 { bass_tokens.push("-") }
+            else { bass_tokens.push(note_name(cell)) }
+        }
+        bar += 1
+    }
+
+    // --- drums ------------------------------------------------------
+    let kick_templates: Vec<str> = [
+        "x . . . x . . . x . . . x . . .",
+        "x . . . . . x . x . . . . . . .",
+        "x . . x . . . . x . . x . . . .",
+        "x . . . . . . x x . . . . . . .",
+    ]
+    let hat_templates: Vec<str> = [
+        ". . x . . . x . . . x . . . x .",
+        "x . x . x . x . x . x . x . x .",
+        "x . x x x . x . x . x x x . x .",
+    ]
+    let kick_t: Vec<str> = kick_templates[((hash >> 24u64) % 4u64)].split(" ")
+    let hat_t: Vec<str> = hat_templates[((hash >> 28u64) % 3u64)].split(" ")
+    let kick_tokens: Vec<str> = []
+    let snare_tokens: Vec<str> = []
+    let hat_tokens: Vec<str> = []
+    bar = 0
+    while bar < bars {
+        let step: u64 = 0
+        while step < 16 {
+            kick_tokens.push(kick_t[step].clone())
+            let snare_hit: bool = step == 4 || step == 12
+                || (step == 15 && ((hash >> 32u64) & 1u64) == 1u64)
+                || (bar == bars - 1 && (step == 14 || step == 15))
+            snare_tokens.push(if snare_hit { "x" } else { "." })
+            hat_tokens.push(hat_t[step].clone())
+            step += 1
+        }
+        bar += 1
+    }
+    // Hat accents where words start (first phrase pass only).
+    for start in word_starts {
+        if start < target { hat_tokens[start] = "x" }
+    }
+
+    TextMusic {
+        hash, bpm, bars, chords, chord_roots, chord_qualities,
+        melody: join_tokens(melody_tokens),
+        bass: join_tokens(bass_tokens),
+        kick: join_tokens(kick_tokens),
+        snare: join_tokens(snare_tokens),
+        hat: join_tokens(hat_tokens),
+    }
+}
+
+// One-line pattern summary: bpm, chords and every track. This is the
+// exact pattern render_text_music plays.
+pub fn text_pattern(text: str) -> str {
+    let plan: TextMusic = text_music_plan(text)
+    "bpm=${plan.bpm.to_u64()} chords=${plan.chords} melody=${plan.melody} bass=${plan.bass} kick=${plan.kick} snare=${plan.snare} hat=${plan.hat}"
+}
+
+// Play a token track: note name + "-" sustains, "." rests.
+priv fn render_token_track(mut mix: Mix, pattern: str, bpm: f64, vel: f64, wave: Wave, env: Adsr, pan: f64) {
+    let step: f64 = 60.0 / bpm / 4.0
+    let tokens: Vec<str> = pattern.split(" ")
+    let i: u64 = 0
+    while i < tokens.len() {
+        let midi: i64 = note_midi(tokens[i].clone())
+        if midi >= 0 {
+            let len_steps: u64 = 1
+            while i + len_steps < tokens.len() && tokens[i + len_steps] == "-" {
+                len_steps += 1
+            }
+            add_note(mut mix, midi, i.to_f64() * step,
+                len_steps.to_f64() * step * 0.95, vel, wave, env.clone(), pan)
+            i += len_steps
+        } else {
+            i += 1
+        }
+    }
+}
+
+// Render the plan to a mix (44.1 kHz stereo, normalized, never clips).
+pub fn build_text_music(text: str) -> Mix {
+    let plan: TextMusic = text_music_plan(text)
+    let bar: f64 = 60.0 / plan.bpm * 4.0
+    let mix = mix_new(plan.bars.to_f64() * bar + 1.5, 44100)
+    let pad = Adsr { attack: 0.08, decay: 0.3, sustain: 0.55, release: 0.5 }
+    let pluck = Adsr { attack: 0.005, decay: 0.25, sustain: 0.45, release: 0.18 }
+    let bass_env = Adsr { attack: 0.01, decay: 0.12, sustain: 0.6, release: 0.15 }
+
+    let b: u64 = 0
+    while b < plan.bars {
+        let t: f64 = b.to_f64() * bar
+        add_chord(mut mix, plan.chord_roots[b], plan.chord_qualities[b].clone(),
+            t, bar * 0.95, 0.15, .Triangle, pad.clone())
+        add_chord(mut mix, plan.chord_roots[b] + 12, plan.chord_qualities[b].clone(),
+            t + bar * 0.5, bar * 0.5, 0.08, .Sine, pad.clone())
+        b += 1
+    }
+    render_token_track(mut mix, plan.bass.clone(), plan.bpm, 0.36, .Saw, bass_env, 0.0)
+    render_token_track(mut mix, plan.melody.clone(), plan.bpm, 0.38, .Sine, pluck, -0.1)
+    seq_drums(mut mix, plan.kick.clone(), plan.bpm, 0.0, "kick", 0.85)
+    seq_drums(mut mix, plan.snare.clone(), plan.bpm, 0.0, "snare", 0.5)
+    seq_drums(mut mix, plan.hat.clone(), plan.bpm, 0.0, "hat", 0.3)
+
+    delay(mut mix, 60.0 / plan.bpm * 0.75, 0.35, 0.2)
+    reverb(mut mix, 0.16)
+    normalize(mut mix)
+    move mix
+}
+
+// Render text to a WAV file; returns the duration in seconds.
+pub fn render_text_music(text: str, path: str) -> f64 needs { std.sys.Fs } {
+    let mix = build_text_music(text)
+    let seconds: f64 = mix_seconds(mix.clone())
+    write_wav(path, mix)
+    seconds
+}

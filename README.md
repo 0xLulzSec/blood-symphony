@@ -8,10 +8,11 @@ rendered to 16-bit stereo WAV by one native binary.
 ## Quick start
 
 ```sh
-blood test                 # 7/7 tests
+blood test                 # 11/11 tests
 blood run demo.main        # renders demo.wav (18.6s demo song)
 blood run demo.main -- out.wav
 blood run clone.main -- input.wav output.wav   # analyze + resynthesize
+blood run voice_music.main -- speech.wav song.wav   # voice -> music
 ```
 
 The demo song is an 8-bar Am–F–C–G loop at 112 BPM: pad chords,
@@ -25,7 +26,7 @@ delay and reverb.
 - **Drum synth** — kick (pitch-drop sine), snare (noise + body tone),
   hat (high-passed noise)
 - **Music helpers** — `note_freq`, `note_midi("F#3")`, scales
-  (major/minor/pentatonic/blues), chords (maj/min/maj7/min7/dom7/sus4/dim)
+  (major/minor/pentatonic/minor_pentatonic/blues), chords (maj/min/maj7/min7/dom7/sus4/dim)
 - **Sequencer** — step patterns at any BPM, 16th-note grid:
   `seq_notes(mix, "A4 . C5 . E5 . D5 C5", bpm, ...)` and
   `seq_drums(mix, "x . . . x . . .", bpm, ..., "kick", ...)`
@@ -41,6 +42,50 @@ delay and reverb.
   then resynthesis with Blood Symphony oscillators/envelopes/drums.
   This clones melody and structure, not a singer's voice or the
   original timbre; dense mixes interleave some chord tones
+- **Voice to music** — speech -> transcript -> deterministic song
+  (see below)
+
+## Voice to music
+
+Speech in, song out, all in Blood: the TinyASR port in
+`symphony-asr/` transcribes a 16 kHz mono 16-bit WAV on the CPU
+(`ta.transcribe_cpu` — fbank, encoder, greedy RNN-T, no Metal/GPU),
+and `symphony/text_music.blood` maps the transcript deterministically
+to a 4–8 bar song rendered to 44.1 kHz stereo WAV. Same voice, same
+song, byte for byte, every run.
+
+```sh
+# model: a TinyASR .tzf pack (see symphony-asr/README.md)
+blood run voice_music.main -- speech.wav song.wav --model id-ms.tzf
+blood run voice_music.main -- speech.wav song.wav
+#   model search: $SYMPHONY_ASR_MODEL, then ./id-ms.tzf, then /tmp/id-ms.tzf
+```
+
+It prints the transcript, BPM, chord progression and the melody /
+bass / kick / snare / hat patterns (16th-note tokens: note name,
+`-` sustain, `.` rest, `x` drum hit), then writes the WAV.
+
+The mapping is a pure function of the text (`text_hash`,
+`text_music_plan`, `text_pattern`, `render_text_music` in
+`symphony/text_music.blood`):
+
+- **Hash** — FNV-1a 64 over the normalized text (lowercase words,
+  punctuation dropped) drives everything below.
+- **BPM** — 90–120 from the hash.
+- **Chords** — one of four A-minor progressions chosen by hash bits
+  (Am–F–C–G, Am–G–F–G, Dm–Am–F–G, Am–Em–F–G), one chord per bar,
+  pad + bass on the chord root.
+- **Melody** — A minor pentatonic, one note per vowel; the letters
+  around the vowel walk the scale degree, and note length grows
+  with word length (long words, long notes). The phrase repeats
+  degree-shifted or truncates to fill 4–8 bars.
+- **Drums** — kick template and hat density from hash bits, snare
+  backbeat with a ghost note, hat accents where words start, and a
+  snare fill in the last bar.
+
+Example (Indonesian sample, `id-ms.tzf`): transcript
+"Meng mengatakan suaraku memb memb membeli......." renders at
+119 BPM over Am–F–C–G to a 9.6 s `voice-music.wav`.
 
 ## Example
 
@@ -84,10 +129,17 @@ symphony/           the synthesis library (namespace symphony)
   clone.blood       WAV reader, FFT, note/onset/tempo/chord analysis,
                     transcription, resynthesis
   clone_tests.blood FFT/dominant-note/analyze-resynthesize tests
+  text_music.blood  deterministic text -> song mapping + renderer
+  text_music_tests.blood determinism/clipping/duration tests
 demo/               demo song CLI (namespace demo)
 clone/              clone CLI (namespace clone)
+symphony-asr/       TinyASR speech-to-text library (namespace ta);
+                    transcribe_cpu is the pure-CPU path
+symphony-asr-cli/   tinyasr-blood program root (entry ta.main)
+voice-music/        voice -> music CLI (namespace voice_music)
 clone.wav           resynthesis of demo.wav (regenerate with clone.main)
 demo.wav            rendered demo (regenerate with blood run demo.main)
+voice-music.wav     voice -> music render (regenerate with voice_music.main)
 ```
 
 ## Roadmap

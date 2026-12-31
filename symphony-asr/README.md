@@ -15,13 +15,20 @@ TinyASR packs, downloaded separately from Hugging Face
   (`Rnnt.greedy`) instead of the Metal beam-search kernel, which
   returned empty transcripts under the emulator.
 - Linux links `metal_stub.c`; no Metal/AVFoundation needed.
+- `ta.transcribe_cpu(model_path, wav_path)` (cpu.blood) is the `--cpu`
+  path as a library function — fbank -> encoder -> greedy RNN-T ->
+  words, with no GPU device opened at all — so other packages
+  (voice-music) can depend on this one. The program root therefore
+  lives in `../symphony-asr-cli/` (entry `ta.main`, dispatch in
+  `ta.cli`): a package listed in another member's deps may not
+  provide `std.sys.Host` in its main.
 
 ## Use
 
 ```sh
 curl -LO https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/id-ms.tzf.gz
 gunzip id-ms.tzf.gz
-blood build --release symphony-asr -o symphony-asr-bin   # from workspace root
+blood build --release symphony-asr-cli -o symphony-asr-bin   # from workspace root
 ./symphony-asr-bin transcribe id-ms.tzf speech-16k-mono.wav --cpu --time
 ```
 

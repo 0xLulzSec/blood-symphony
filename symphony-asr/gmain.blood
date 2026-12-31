@@ -63,7 +63,7 @@ priv fn cmd_check(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.s
 /// bench MODEL PIECES.bin [emu]: encodes every piece (u32 count, then u32 frames + frames x 80 f32 each).
 /// bench MODEL PIECES.bin [emu|B]: encodes every piece (u32 count, then u32 frames + frames x 80 f32 each),
 /// up to B consecutive equal-length pieces per pass (default 1).
-priv fn cmd_bench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, TzfError, GpuError } {
+priv fn cmd_bench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError } {
     let emu = a.len() > 3 && a[3] == "emu"
     let bmax: u64 = if a.len() > 3 && !emu { std.num.parse_u64(a[3]) catch { _ => 1u64 } } else { 1u64 }
     let tl0 = std.perf.now_ns()
@@ -119,7 +119,7 @@ priv fn cmd_bench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.s
 }
 
 /// check2 MODEL FEATS.f32: two copies in one batch must each equal the single-piece run.
-priv fn cmd_check2(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, TzfError, GpuError } {
+priv fn cmd_check2(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError } {
     let m = load_enc(a[1])?
     let feats = read_f32s(std.sys.Fs.read(a[2])?)
     let t = feats.len() / 80
@@ -241,7 +241,7 @@ priv fn cmd_headcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
 
 
 /// beambench MODEL.tzf HEAD.bin: one piece's beam search and greedy decoding on the GPU, timed (the longest query).
-priv fn cmd_beambench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, TzfError, GpuError } {
+priv fn cmd_beambench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError } {
     let tz = Tzf.parse(std.sys.Fs.read(a[1])?, { n => n.starts_with("decoder") || n.starts_with("joiner") })?
     let r = Rnnt.load(mut tz)?
     let d = open_dev(false)?
@@ -654,23 +654,26 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
-    provide { std.sys.Host } {
-        provide { GpuSys } {
-            let a = std.os.args()
-            if a.len() < 3 { return usage() }
-            match a[0] {
-                "check" => provide { std.tasks.PoolTasks } { cmd_check(a)? }
-                "bench" => cmd_bench(a)?
-                "check2" => cmd_check2(a)?
-                "transcribe" => provide { std.tasks.PoolTasks } { run_transcribe(a) }
-                "live" => provide { std.tasks.PoolTasks } { run_live(a) }
-                "fbcheck" => provide { std.tasks.PoolTasks } { cmd_fbcheck(a)? }
-                "headcheck" => provide { std.tasks.PoolTasks } { cmd_headcheck(a)? }
-                "beambench" => cmd_beambench(a)?
-                "vadcheck" => provide { std.tasks.PoolTasks } { cmd_vadcheck(a)? }
-                _ => usage()
-            }
-        }
+/// CLI dispatch for the tinyasr-blood commands. The program root
+/// (package symphony-asr-cli, entry ta.main) provides Host/GpuSys/
+/// PoolTasks and passes argv here; keeping the root out of this
+/// package lets voice-music depend on it as a library
+/// (transcribe_cpu) — a dep member's main may not provide Host.
+pub fn cli(a: [str]) -> u8
+    needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, TzfError, GpuError, WavError, VadError }
+{
+    if a.len() < 3 { return usage() }
+    match a[0] {
+        "check" => cmd_check(a)?
+        "bench" => cmd_bench(a)?
+        "check2" => cmd_check2(a)?
+        "transcribe" => run_transcribe(a)
+        "live" => run_live(a)
+        "fbcheck" => cmd_fbcheck(a)?
+        "headcheck" => cmd_headcheck(a)?
+        "beambench" => cmd_beambench(a)?
+        "vadcheck" => cmd_vadcheck(a)?
+        _ => usage()
     }
 }

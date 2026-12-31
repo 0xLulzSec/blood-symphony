@@ -1,0 +1,52 @@
+namespace symphony
+
+test "text music mapping is deterministic" {
+    let a: str = "halo dunia apa kabar hari ini"
+    assert text_hash(a.clone()) == text_hash(a.clone())
+    assert text_pattern(a.clone()) == text_pattern(a.clone())
+    // Case and punctuation normalize away.
+    assert text_pattern("Halo, dunia! Apa kabar hari ini?")
+        == text_pattern(a.clone())
+    let plan: TextMusic = text_music_plan(a.clone())
+    assert plan.bpm >= 90.0 && plan.bpm <= 120.0
+    assert plan.bars >= 4 && plan.bars <= 8
+    assert plan.melody.split(" ").len() == plan.bars * 16
+    assert plan.bass.split(" ").len() == plan.bars * 16
+    assert plan.kick.split(" ").len() == plan.bars * 16
+    assert plan.chord_roots.len() == plan.bars
+    assert scale(57, "minor_pentatonic")[1] == 60
+}
+
+test "different text gives a different pattern" {
+    let a: str = "halo dunia apa kabar hari ini"
+    let b: str = "selamat pagi semoga harimu menyenangkan sekali"
+    assert text_hash(a.clone()) != text_hash(b.clone())
+    assert text_pattern(a.clone()) != text_pattern(b.clone())
+    assert text_music_plan(a.clone()).melody != text_music_plan(b.clone()).melody
+}
+
+test "rendered text music does not clip and has duration" {
+    let mix = build_text_music("halo dunia apa kabar hari ini")
+    assert mix_seconds(mix.clone()) > 4.0
+    assert peak(mix.clone()) > 0.1
+    assert peak(mix.clone()) <= 0.967
+    let wav: WavData = parse_wav(render_wav(mix))
+    assert wav.sample_rate == 44100
+    assert wav.channels == 2
+    assert wav.mono.len() > 44100 * 4
+    // The file-rendering entry point, on an in-memory filesystem.
+    provide { std.sys.MemFs } {
+        let seconds: f64 = render_text_music("halo dunia", "out.wav")
+        assert seconds > 0.0
+        let bytes: Vec<u8> = std.sys.Fs.read("out.wav")?
+        assert bytes.len() > 44
+        assert parse_wav(bytes).mono.len() > 0
+    }
+}
+
+test "empty text still renders a song" {
+    let plan: TextMusic = text_music_plan("")
+    assert plan.bars >= 4
+    assert plan.melody.len() > 0
+    assert text_pattern("") == text_pattern("")
+}

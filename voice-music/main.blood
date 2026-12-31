@@ -1,0 +1,79 @@
+namespace voice_music
+
+// Blood Symphony voice -> music CLI: speech in, song out, pure Blood.
+//
+//   blood run voice_music.main -- input.wav output.wav [--model id-ms.tzf]
+//
+// Input is a 16 kHz mono 16-bit WAV (the ASR's format). The model is
+// a TinyASR .tzf pack; without --model it is searched in
+// $SYMPHONY_ASR_MODEL, then ./id-ms.tzf, then /tmp/id-ms.tzf.
+// Transcription runs on the CPU (ta.transcribe_cpu, no Metal/GPU);
+// the transcript is mapped deterministically to a song by
+// symphony.text_music_plan and rendered to output.wav (44.1 kHz
+// stereo). Same voice, same song, every run.
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: blood run voice_music.main -- input.wav output.wav [--model MODEL.tzf]")
+    std.sys.Stdio.eprintln("  input: 16 kHz mono 16-bit WAV; model default: $$SYMPHONY_ASR_MODEL, ./id-ms.tzf, /tmp/id-ms.tzf")
+    2
+}
+
+priv fn default_model() -> str needs { std.sys.Fs, std.sys.Env } {
+    let from_env: str = std.sys.Env.var("SYMPHONY_ASR_MODEL") ?? ""
+    if from_env.len() > 0 { return from_env }
+    if std.sys.Fs.exists("./id-ms.tzf") ?? false { return "./id-ms.tzf" }
+    "/tmp/id-ms.tzf"
+}
+
+priv fn run(input: str, output: str, model: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, ta.TzfError, ta.WavError }
+{
+    let transcript: str = ta.transcribe_cpu(model, input)?
+    let plan: symphony.TextMusic = symphony.text_music_plan(transcript.clone())
+    let seconds: f64 = symphony.render_text_music(transcript.clone(), output)
+
+    let shown: str = if transcript.len() > 0 { transcript.clone() } else { "(kosong)" }
+    std.sys.Stdio.write_out(std.bytes.of_str("transcript: ${shown}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("bpm: ${plan.bpm.to_u64()}  chords: ${plan.chords}  bars: ${plan.bars}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("melody: ${plan.melody}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("bass:   ${plan.bass}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("kick:   ${plan.kick}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("snare:  ${plan.snare}\n"))?
+    std.sys.Stdio.write_out(std.bytes.of_str("hat:    ${plan.hat}\n"))?
+    std.sys.Stdio.eprintln("voice-music: wrote ${output} (${seconds}s, model ${model})")
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let args: Vec<str> = std.os.args()
+            let positional: Vec<str> = []
+            let model: str = ""
+            let i: u64 = 0
+            while i < args.len() {
+                let a: str = args[i].clone()
+                if a == "--model" && i + 1 < args.len() {
+                    model = args[i + 1].clone()
+                    i += 1
+                } else if a.starts_with("--model=") {
+                    model = a[8..a.len()].clone()
+                } else if a.starts_with("--") {
+                    std.sys.Stdio.eprintln("unknown option ${a}")
+                    return usage()
+                } else {
+                    positional.push(a)
+                }
+                i += 1
+            }
+            if positional.len() != 2 { return usage() }
+            if model.len() == 0 { model = default_model() }
+            run(positional[0].clone(), positional[1].clone(), model) catch {
+                ta.WavError { message: m } => { std.sys.Stdio.eprintln("error: ${m}"); 1u8 }
+                ta.TzfError { message: m } => { std.sys.Stdio.eprintln("error: ${m}"); 1u8 }
+                std.sys.IoError { path: p, .. } => { std.sys.Stdio.eprintln("error: cannot read ${p}"); 1u8 }
+            }
+        }
+    }
+}

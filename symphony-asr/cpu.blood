@@ -1,0 +1,72 @@
+namespace ta
+
+/// Transcribe a 16 kHz mono 16-bit WAV on the CPU only.
+///
+/// This is the `--cpu` path of `cmd_transcribe` extracted as a library
+/// function: fbank -> Encoder.encode -> Rnnt.greedy -> words_of, in
+/// 20 s pieces, with the same capitalization / quote balancing /
+/// final full stop as the CLI. Unlike `cmd_transcribe` it never opens
+/// a GPU/Metal device (no `GpuSys`, no `Dev`, no `GDec`), so callers
+/// on Linux do not need the FFI device layer at runtime; they only
+/// need filesystem access for the model + WAV and the task pool the
+/// encoder/fbank parallelize over.
+///
+/// Returns the transcript, one line per 20 s piece, with no trailing
+/// newline. Empty audio (or audio with no recognized words) returns "".
+pub fn transcribe_cpu(model_path: str, wav_path: str) -> str
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, TzfError, WavError }
+{
+    let tz = Tzf.parse(std.sys.Fs.read(model_path)?, keep_all)?
+    let m = Encoder.load(mut tz)?
+    let r = Rnnt.load(mut tz)?
+    let pieces = tz.pieces.clone()
+    let x = read_wav(std.sys.Fs.read(wav_path)?)?
+    let fb = Fbank.new()
+
+    // 20 s pieces, exactly as cmd_transcribe cuts them.
+    let lines: Vec<Vec<str>> = []
+    let ended = true
+    let s0: u64 = 0
+    while s0 < x.len() {
+        let s1 = std.num.min(x.len(), s0 + 320000)
+        let f = fb.all(x[s0..s1])
+        let t = f.len() / 80
+        if t >= 16 {
+            let (enc, te) = m.encode(f, t)
+            let toks = r.greedy(enc, te)
+            let ws = words_of(pieces, toks)
+            if ws.len() > 0 {
+                let now_end = is_end(ws[ws.len() - 1])
+                if ended { ws[0] = cap(ws[0]) }
+                ended = now_end
+                lines.push(balance_quotes(ws))
+            }
+        }
+        s0 = s1
+    }
+
+    if lines.len() > 0 {
+        let li = lines.len() - 1
+        let l = lines[li].clone()
+        if l.len() > 0 {
+            let wi = l.len() - 1
+            if !is_end(l[wi]) {
+                let w = trim_trail(l[wi])
+                w.push(".")
+                l[wi] = w
+                lines[li] = l
+            }
+        }
+    }
+
+    let out = ""
+    for l in lines {
+        if out.len() > 0 { out.push("\n") }
+        for i in 0u64..l.len() {
+            if i > 0 { out.push(" ") }
+            out.push(l[i])
+        }
+    }
+    out
+}
