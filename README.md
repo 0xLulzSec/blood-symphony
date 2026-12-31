@@ -1,14 +1,18 @@
 # Blood Symphony
 
-Pure [Blood](https://blood-lang.org) music synthesis. No external
-dependencies, no FFI, no samples — every sample is computed from
-oscillators, envelopes, filters and effects in Blood itself, and
-rendered to 16-bit stereo WAV by one native binary.
+Pure [Blood](https://blood-lang.org) music synthesis. The core
+`symphony` library has no external dependencies, no FFI and no
+samples — every sample is computed from oscillators, envelopes,
+filters and effects in Blood itself, and rendered to 16-bit stereo
+WAV. The optional speech-to-text and web packages are separate:
+speech recognition needs a separately downloaded `.tzf` model pack
+(not included in this repository), and the web package pulls a
+pinned git dependency.
 
 ## Quick start
 
 ```sh
-blood test                 # 11/11 tests
+blood test                 # 25/25 tests
 blood run demo.main        # renders demo.wav (18.6s demo song)
 blood run demo.main -- out.wav
 blood run clone.main -- input.wav output.wav   # analyze + resynthesize
@@ -47,7 +51,7 @@ delay and reverb.
 
 ## Voice to music
 
-Speech in, song out, all in Blood: the TinyASR port in
+Speech in, song out, all in Blood: the speech-to-text port in
 `symphony-asr/` transcribes a 16 kHz mono 16-bit WAV on the CPU
 (`ta.transcribe_cpu` — fbank, encoder, greedy RNN-T, no Metal/GPU),
 and `symphony/text_music.blood` maps the transcript deterministically
@@ -55,7 +59,7 @@ to a 4–8 bar song rendered to 44.1 kHz stereo WAV. Same voice, same
 song, byte for byte, every run.
 
 ```sh
-# model: a TinyASR .tzf pack (see symphony-asr/README.md)
+# model: a .tzf speech model pack (see symphony-asr/README.md)
 blood run voice_music.main -- speech.wav song.wav --model id-ms.tzf
 blood run voice_music.main -- speech.wav song.wav
 #   model search: $SYMPHONY_ASR_MODEL, then ./id-ms.tzf, then /tmp/id-ms.tzf
@@ -131,23 +135,28 @@ symphony/           the synthesis library (namespace symphony)
   clone_tests.blood FFT/dominant-note/analyze-resynthesize tests
   text_music.blood  deterministic text -> song mapping + renderer
   text_music_tests.blood determinism/clipping/duration tests
+  midi.blood        SMF format 0/1 export, 0/1/2 import
+  midi_tests.blood  MIDI roundtrip/running-status tests
+  instruments.blood piano, guitar, bass synth, chorus
+  instruments_tests.blood instrument decay/pitch/chorus tests
 demo/               demo song CLI (namespace demo)
 clone/              clone CLI (namespace clone)
-symphony-asr/       TinyASR speech-to-text library (namespace ta);
+symphony-asr/       speech-to-text library (namespace ta);
                     transcribe_cpu is the pure-CPU path
-symphony-asr-cli/   tinyasr-blood program root (entry ta.main)
+symphony-asr-cli/   speech-to-text program root (entry ta.main)
 voice-music/        voice -> music CLI (namespace voice_music)
-clone.wav           resynthesis of demo.wav (regenerate with clone.main)
-demo.wav            rendered demo (regenerate with blood run demo.main)
-voice-music.wav     voice -> music render (regenerate with voice_music.main)
+web/                live web upload page + voice-music API
+                    (see web/README.md)
+*.wav               local renders (demo/clone/voice-music; gitignored,
+                    regenerate with the commands above)
 ```
 
-## Voice to music, web, MIDI, instruments
+## Also included
 
 - **Voice → text → music** — `voice-music/` transcribes speech with
-  `symphony-asr` (tinyasr.blood Linux CPU port, pack id-ms/en) and maps
+  `symphony-asr` (Linux CPU port, id-ms/en model packs) and maps
   the text deterministically to melody/chords/drums.
-- **Live web on Vena** — `web/` serves an upload page; POST a 16 kHz
+- **Live web** — `web/` serves an upload page; POST a 16 kHz
   mono WAV to `/api/voice-music?lang=id|en`, get `{text, audio_url}`
   and play the rendered music. See `web/README.md`.
 - **MIDI** — SMF format 0/1 export and 0/1/2 import in pure Blood
@@ -157,8 +166,9 @@ voice-music.wav     voice -> music render (regenerate with voice_music.main)
 - **Clone accuracy** — autocorrelation tempo (demo detected 112.25 BPM
   vs 112 true) and melody separation via harmonic masking + Viterbi
   (precision 0.79, recall 0.86 on the demo ground truth).
-- **ASR CPU tuning** — SIMD f32x8 FMA encoder: 3.8x faster encoder,
-  2.27x realtime end-to-end on the shared VM, transcripts identical.
+- **ASR CPU tuning** — SIMD f32x8 FMA encoder (measured 3.8x faster
+  encoder and 2.27x realtime end-to-end on the development VM, with
+  identical transcripts; absolute speed depends on the machine).
 
 ## Roadmap
 

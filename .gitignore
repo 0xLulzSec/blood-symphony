@@ -2,3 +2,5 @@ demo.wav
 *.wav
 .blood/
 dist/
+*.tzf
+*.tzf.gz
