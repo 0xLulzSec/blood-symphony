@@ -1,6 +1,6 @@
 Package {
     name: "web"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "web.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]

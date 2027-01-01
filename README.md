@@ -9,6 +9,10 @@ speech recognition needs a separately downloaded `.tzf` model pack
 (not included in this repository), and the web package pulls a
 pinned git dependency.
 
+**Release:** v0.1.0, published 2026-12-31 (tag `v0.1.0`).
+See [CHANGELOG.md](CHANGELOG.md) for what is included and for
+post-release changes under Unreleased.
+
 ## Quick start
 
 ```sh
@@ -125,7 +129,7 @@ pub fn main() fails { std.sys.IoError } {
 ## Layout
 
 ```
-workspace.blood     Blood 0.0.28 workspace
+workspace.blood     Blood 0.0.29 workspace
 symphony/           the synthesis library (namespace symphony)
   lib.blood         oscillators, ADSR, drums, filters, effects,
                     sequencer, WAV renderer

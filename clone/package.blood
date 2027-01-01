@@ -1,6 +1,6 @@
 Package {
     name: "clone"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "clone.main"
     ffi: Ffi {}
     caps: [.Fs, .Stdio, .Env]
