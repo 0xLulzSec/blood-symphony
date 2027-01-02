@@ -1,0 +1,418 @@
+namespace symphony
+
+// Blood Symphony extended synthesis — biquad filters, flanger,
+// FM synthesis and wavetable oscillators in pure Blood.
+//
+// Biquad: RBJ Audio EQ Cookbook coefficients (lowpass, highpass,
+// bandpass with constant 0 dB peak gain, notch, peaking), direct
+// form I, one state per channel. Flanger: short modulated delay
+// (sub-10 ms sweep) with feedback into the delay line, LFO phase
+// inverted between channels. FM: two-operator phase modulation
+// with a decaying modulation index and optional modulator
+// self-feedback. Wavetable: single-cycle tables (harmonic-sum
+// saw/square, analytic sine/triangle/pulse), linear-interpolated
+// playback, and a morph sweep between two tables over a note.
+
+priv fn clamp_range(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ----------------------------------------------------------------
+// Biquad filter
+// ----------------------------------------------------------------
+
+pub struct Biquad {
+    pub b0: f64 = 1.0,
+    pub b1: f64 = 0.0,
+    pub b2: f64 = 0.0,
+    pub a1: f64 = 0.0,
+    pub a2: f64 = 0.0,
+    pub x1: f64 = 0.0,
+    pub x2: f64 = 0.0,
+    pub y1: f64 = 0.0,
+    pub y2: f64 = 0.0,
+}
+
+// Design a biquad. kind: "lowpass", "highpass", "bandpass",
+// "notch" or "peaking" (anything else is a lowpass). freq is the
+// cutoff / centre in Hz, q the resonance (0.7071 is Butterworth),
+// gain_db applies to "peaking" only. Frequency and q are clamped
+// to stable ranges for the given sample rate.
+pub fn biquad_new(kind: str, freq: f64, q: f64, gain_db: f64,
+        sample_rate: u64) -> Biquad {
+    let sr: f64 = sample_rate.to_f64()
+    let f: f64 = clamp_range(freq, 10.0, 0.45 * sr)
+    let qq: f64 = clamp_range(q, 0.1, 24.0)
+    let w0: f64 = 6.283185307179586 * f / sr
+    let cos_w: f64 = std.f64.cos(w0)
+    let alpha: f64 = std.f64.sin(w0) / (2.0 * qq)
+    let big_a: f64 = std.f64.pow(10.0, gain_db / 40.0)
+    // Unnormalised coefficients per kind, then divide through by a0.
+    let b0: f64 = 0.0
+    let b1: f64 = 0.0
+    let b2: f64 = 0.0
+    let a0: f64 = 1.0 + alpha
+    let a1: f64 = -2.0 * cos_w
+    let a2: f64 = 1.0 - alpha
+    match kind {
+        "highpass" => {
+            b0 = (1.0 + cos_w) / 2.0
+            b1 = -(1.0 + cos_w)
+            b2 = (1.0 + cos_w) / 2.0
+        }
+        "bandpass" => {
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
+        }
+        "notch" => {
+            b0 = 1.0
+            b1 = -2.0 * cos_w
+            b2 = 1.0
+        }
+        "peaking" => {
+            b0 = 1.0 + alpha * big_a
+            b1 = -2.0 * cos_w
+            b2 = 1.0 - alpha * big_a
+            a0 = 1.0 + alpha / big_a
+            a2 = 1.0 - alpha / big_a
+        }
+        _ => {
+            b0 = (1.0 - cos_w) / 2.0
+            b1 = 1.0 - cos_w
+            b2 = (1.0 - cos_w) / 2.0
+        }
+    }
+    Biquad {
+        b0: b0 / a0, b1: b1 / a0, b2: b2 / a0,
+        a1: a1 / a0, a2: a2 / a0,
+        x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+    }
+}
+
+// Process one sample (direct form I), advancing the filter state.
+pub fn biquad_process(mut filter: Biquad, x: f64) -> f64 {
+    let y: f64 = filter.b0 * x + filter.b1 * filter.x1
+        + filter.b2 * filter.x2
+        - filter.a1 * filter.y1 - filter.a2 * filter.y2
+    filter.x2 = filter.x1
+    filter.x1 = x
+    filter.y2 = filter.y1
+    filter.y1 = y
+    y
+}
+
+pub fn biquad_reset(mut filter: Biquad) {
+    filter.x1 = 0.0
+    filter.x2 = 0.0
+    filter.y1 = 0.0
+    filter.y2 = 0.0
+}
+
+// Filter a mono buffer in place.
+pub fn biquad_apply(mut buf: Vec<f64>, kind: str, freq: f64,
+        q: f64, sample_rate: u64) {
+    let filter = biquad_new(kind, freq, q, 0.0, sample_rate)
+    let i: u64 = 0
+    while i < buf.len() {
+        buf[i] = biquad_process(mut filter, buf[i])
+        i += 1
+    }
+}
+
+// Filter both channels of a mix in place, independent state each.
+pub fn biquad_mix(mut mix: Mix, kind: str, freq: f64, q: f64) {
+    let left_filter = biquad_new(kind.clone(), freq, q, 0.0,
+        mix.sample_rate)
+    let right_filter = biquad_new(kind, freq, q, 0.0, mix.sample_rate)
+    let i: u64 = 0
+    while i < mix.left.len() {
+        mix.left[i] = biquad_process(mut left_filter, mix.left[i])
+        mix.right[i] = biquad_process(mut right_filter, mix.right[i])
+        i += 1
+    }
+}
+
+// ----------------------------------------------------------------
+// Flanger
+// ----------------------------------------------------------------
+
+// Stereo flanger: a very short delay swept by an LFO, with the
+// delayed signal fed back into the delay line so the comb-filter
+// notches deepen and sweep. rate in Hz (typical 0.05-2), depth_ms
+// the sweep width around a 2.5 ms centre (clamped so the delay
+// stays within 0.2-8 ms), feedback 0..0.85, wet 0..1. The right
+// channel's LFO is phase inverted for stereo movement.
+pub fn flanger(mut mix: Mix, rate: f64, depth_ms: f64,
+        feedback: f64, wet: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let w: f64 = clamp01(wet)
+    if w <= 0.0 || mix.left.is_empty() { return }
+    let fb: f64 = clamp_range(feedback, 0.0, 0.85)
+    let centre: f64 = 0.0025
+    let depth: f64 = clamp_range(depth_ms / 1000.0, 0.0, 0.0023)
+    let dry_left: Vec<f64> = mix.left.clone()
+    let dry_right: Vec<f64> = mix.right.clone()
+    // Delay-line contents per channel: dry + feedback * delayed.
+    let line_left: Vec<f64> = []
+    let line_right: Vec<f64> = []
+    let i: u64 = 0
+    while i < mix.left.len() {
+        let t: f64 = i.to_f64() / sr
+        let lfo: f64 = std.f64.sin(6.283185307179586 * rate * t)
+        let ch: u64 = 0
+        while ch < 2 {
+            let sign: f64 = if ch == 0 { 1.0 } else { -1.0 }
+            let delay_s: f64 = centre + depth * sign * lfo
+            let pos: f64 = i.to_f64() - delay_s * sr
+            let delayed: f64 = if pos < 0.0 { 0.0 } else {
+                let at: u64 = pos.to_u64()
+                let frac: f64 = pos - at.to_f64()
+                if ch == 0 {
+                    if at + 1 < line_left.len() {
+                        line_left[at] * (1.0 - frac)
+                            + line_left[at + 1] * frac
+                    } else if at < line_left.len() { line_left[at] }
+                    else { 0.0 }
+                } else {
+                    if at + 1 < line_right.len() {
+                        line_right[at] * (1.0 - frac)
+                            + line_right[at + 1] * frac
+                    } else if at < line_right.len() { line_right[at] }
+                    else { 0.0 }
+                }
+            }
+            if ch == 0 {
+                line_left.push(dry_left[i] + fb * delayed)
+                mix.left[i] = dry_left[i] * (1.0 - 0.5 * w)
+                    + delayed * w
+            } else {
+                line_right.push(dry_right[i] + fb * delayed)
+                mix.right[i] = dry_right[i] * (1.0 - 0.5 * w)
+                    + delayed * w
+            }
+            ch += 1
+        }
+        i += 1
+    }
+}
+
+// ----------------------------------------------------------------
+// FM synthesis
+// ----------------------------------------------------------------
+
+// Two-operator FM patch. ratio is modulator / carrier frequency
+// (1.0 harmonic, non-integer ratios turn metallic), index the
+// peak modulation depth in radians, feedback the modulator's
+// self-feedback amount (0..0.9, brightens towards a saw), and
+// mod_decay how fast the index falls towards a quarter of its
+// peak (per second; 0 holds it steady).
+pub struct FmPatch {
+    pub ratio: f64 = 1.0,
+    pub index: f64 = 2.0,
+    pub feedback: f64 = 0.0,
+    pub mod_decay: f64 = 3.0,
+}
+
+// Named starting points: "bell", "epiano", "brass", "bass";
+// anything else is the default patch.
+pub fn fm_preset(name: str) -> FmPatch {
+    match name {
+        "bell" => FmPatch {
+            ratio: 2.76, index: 6.0, feedback: 0.0, mod_decay: 2.2,
+        },
+        "epiano" => FmPatch {
+            ratio: 1.0, index: 2.6, feedback: 0.12, mod_decay: 4.5,
+        },
+        "brass" => FmPatch {
+            ratio: 1.0, index: 3.4, feedback: 0.25, mod_decay: 1.2,
+        },
+        "bass" => FmPatch {
+            ratio: 0.5, index: 4.0, feedback: 0.35, mod_decay: 5.0,
+        },
+        _ => FmPatch {},
+    }
+}
+
+// Add one FM note. The amplitude follows env; the modulation
+// index starts at the patch peak and decays as described above,
+// so the attack is bright and the tail mellows like a struck or
+// blown tone. With index 0 this is a plain sine at the carrier.
+pub fn add_fm_patch(mut mix: Mix, midi: i64, start: f64, dur: f64,
+        vel: f64, patch: FmPatch, env: Adsr, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let carrier: f64 = note_freq(midi)
+    let modulator: f64 = carrier * patch.ratio
+    let fb: f64 = clamp_range(patch.feedback, 0.0, 0.9)
+    let gains = pan_gains(clamp01(vel), pan)
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (dur * sr).to_u64()
+    let mod_prev: f64 = 0.0
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let index_now: f64 = patch.index
+            * (0.25 + 0.75 * std.f64.exp(-t * patch.mod_decay))
+        let mod_out: f64 = std.f64.sin(
+            6.283185307179586 * modulator * t + fb * mod_prev)
+        mod_prev = mod_out
+        let v: f64 = std.f64.sin(6.283185307179586 * carrier * t
+            + index_now * mod_out) * adsr_at(env.clone(), t, dur)
+        mix.left[idx] = mix.left[idx] + v * gains.0
+        mix.right[idx] = mix.right[idx] + v * gains.1
+        i += 1
+    }
+}
+
+// Convenience FM note with explicit ratio and index, no feedback.
+pub fn add_fm(mut mix: Mix, midi: i64, start: f64, dur: f64,
+        vel: f64, ratio: f64, index: f64, env: Adsr, pan: f64) {
+    let patch = FmPatch {
+        ratio, index, feedback: 0.0, mod_decay: 3.0,
+    }
+    add_fm_patch(mut mix, midi, start, dur, vel, patch, env, pan)
+}
+
+// ----------------------------------------------------------------
+// Wavetable synthesis
+// ----------------------------------------------------------------
+
+// Build a single-cycle wavetable of `size` samples (clamped to
+// 16..8192), peak-normalised to 1.0. kind: "sine", "saw",
+// "square", "triangle" or "pulse" (25% duty); anything else is a
+// sine. Saw and square are harmonic sums capped below the table
+// size so playback stays smooth instead of aliasing hard.
+pub fn wavetable(kind: str, size: u64) -> Vec<f64> {
+    let n: u64 = if size < 16 { 16 } else if size > 8192 { 8192 }
+        else { size }
+    let table: Vec<f64> = []
+    let harmonics: u64 = if n / 2 > 64 { 64 } else { n / 2 }
+    let i: u64 = 0
+    while i < n {
+        let phase: f64 = i.to_f64() / n.to_f64()
+        let v: f64 = match kind {
+            "saw" => {
+                let s: f64 = 0.0
+                let k: u64 = 1
+                while k <= harmonics {
+                    s = s + std.f64.sin(6.283185307179586
+                        * k.to_f64() * phase) / k.to_f64()
+                    k += 1
+                }
+                s
+            }
+            "square" => {
+                let s: f64 = 0.0
+                let k: u64 = 1
+                while k <= harmonics {
+                    s = s + std.f64.sin(6.283185307179586
+                        * k.to_f64() * phase) / k.to_f64()
+                    k += 2
+                }
+                s
+            }
+            "triangle" => {
+                if phase < 0.25 { 4.0 * phase }
+                else if phase < 0.75 { 2.0 - 4.0 * phase }
+                else { 4.0 * phase - 4.0 }
+            }
+            "pulse" => if phase < 0.25 { 0.75 } else { -0.25 },
+            _ => std.f64.sin(6.283185307179586 * phase),
+        }
+        table.push(v)
+        i += 1
+    }
+    // Peak-normalise so every table plays at the same level.
+    let peak_v: f64 = 0.0
+    for v in table.clone() {
+        if std.f64.abs(v) > peak_v { peak_v = std.f64.abs(v) }
+    }
+    if peak_v > 0.0 {
+        let j: u64 = 0
+        while j < table.len() {
+            table[j] = table[j] / peak_v
+            j += 1
+        }
+    }
+    move table
+}
+
+// Sample a wavetable at `phase` cycles (any real number, wraps),
+// linearly interpolated between neighbouring entries.
+pub fn wavetable_sample(table: Vec<f64>, phase: f64) -> f64 {
+    if table.is_empty() { return 0.0 }
+    let n: f64 = table.len().to_f64()
+    let wrapped: f64 = phase - std.f64.floor(phase)
+    let pos: f64 = wrapped * n
+    let at: u64 = pos.to_u64() % table.len()
+    let frac: f64 = pos - std.f64.floor(pos)
+    let next: u64 = (at + 1) % table.len()
+    table[at] * (1.0 - frac) + table[next] * frac
+}
+
+// Blend two equal-length tables: k = 0 gives a, k = 1 gives b.
+// The shorter table wins if lengths differ.
+pub fn wavetable_morph(a: Vec<f64>, b: Vec<f64>, k: f64) -> Vec<f64> {
+    let blend: f64 = clamp01(k)
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(a[i] * (1.0 - blend) + b[i] * blend)
+        i += 1
+    }
+    move out
+}
+
+// Add one wavetable note: the table loops at the note frequency
+// under the amplitude envelope.
+pub fn add_wavetable(mut mix: Mix, midi: i64, start: f64, dur: f64,
+        vel: f64, table: Vec<f64>, env: Adsr, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let freq: f64 = note_freq(midi)
+    let gains = pan_gains(clamp01(vel), pan)
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (dur * sr).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let v: f64 = wavetable_sample(table.clone(), freq * t)
+            * adsr_at(env.clone(), t, dur)
+        mix.left[idx] = mix.left[idx] + v * gains.0
+        mix.right[idx] = mix.right[idx] + v * gains.1
+        i += 1
+    }
+}
+
+// Add one wavetable note that morphs from table a to table b
+// across its duration — the classic evolving-pad sweep. Both
+// tables should be the same size; the shorter one bounds the
+// blend (see wavetable_morph).
+pub fn add_wavetable_sweep(mut mix: Mix, midi: i64, start: f64,
+        dur: f64, vel: f64, table_a: Vec<f64>, table_b: Vec<f64>,
+        env: Adsr, pan: f64) {
+    let sr: f64 = mix.sample_rate.to_f64()
+    let freq: f64 = note_freq(midi)
+    let gains = pan_gains(clamp01(vel), pan)
+    let first: u64 = (start * sr).to_u64()
+    let count: u64 = (dur * sr).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let idx: u64 = first + i
+        if idx >= mix.left.len() { break }
+        let t: f64 = i.to_f64() / sr
+        let k: f64 = if dur > 0.0 { clamp01(t / dur) } else { 1.0 }
+        let phase: f64 = freq * t
+        let v: f64 = (wavetable_sample(table_a.clone(), phase)
+                * (1.0 - k)
+            + wavetable_sample(table_b.clone(), phase) * k)
+            * adsr_at(env.clone(), t, dur)
+        mix.left[idx] = mix.left[idx] + v * gains.0
+        mix.right[idx] = mix.right[idx] + v * gains.1
+        i += 1
+    }
+}

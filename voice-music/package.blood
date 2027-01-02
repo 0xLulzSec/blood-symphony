@@ -1,6 +1,6 @@
 Package {
     name: "voice-music"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "voice_music.main"
     ffi: Ffi {}
     caps: [.Fs, .Stdio, .Env, .Scheduler]

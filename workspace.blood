@@ -1,4 +1,4 @@
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: ["symphony", "demo", "clone", "symphony-asr", "symphony-asr-cli", "voice-music", "web"]
 }

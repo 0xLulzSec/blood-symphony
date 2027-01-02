@@ -1,0 +1,219 @@
+namespace symphony
+
+priv fn synth_sine_buf(freq: f64, seconds: f64) -> Vec<f64> {
+    let buf: Vec<f64> = []
+    let count: u64 = (seconds * 44100.0).to_u64()
+    let i: u64 = 0
+    while i < count {
+        buf.push(std.f64.sin(6.283185307179586 * freq
+            * i.to_f64() / 44100.0))
+        i += 1
+    }
+    move buf
+}
+
+// RMS over the second half, after filter transients settle.
+priv fn synth_rms_settled(buf: Vec<f64>) -> f64 {
+    let from: u64 = buf.len() / 2
+    let sum: f64 = 0.0
+    let i: u64 = from
+    while i < buf.len() {
+        sum = sum + buf[i] * buf[i]
+        i += 1
+    }
+    std.f64.sqrt(sum / (buf.len() - from).to_f64())
+}
+
+test "biquad lowpass and highpass shape the spectrum" {
+    // DC passes a lowpass and is rejected by a highpass.
+    let dc: Vec<f64> = []
+    let i: u64 = 0
+    while i < 4410 { dc.push(1.0); i += 1 }
+    let dc_lp: Vec<f64> = dc.clone()
+    biquad_apply(mut dc_lp, "lowpass", 1000.0, 0.7071, 44100)
+    assert std.f64.abs(dc_lp[4409] - 1.0) < 0.01
+    let dc_hp: Vec<f64> = dc.clone()
+    biquad_apply(mut dc_hp, "highpass", 1000.0, 0.7071, 44100)
+    assert std.f64.abs(dc_hp[4409]) < 0.01
+    // 8 kHz is far above a 500 Hz lowpass: strongly attenuated,
+    // and passes a 500 Hz highpass almost untouched.
+    let hf_lp: Vec<f64> = synth_sine_buf(8000.0, 0.5)
+    biquad_apply(mut hf_lp, "lowpass", 500.0, 0.7071, 44100)
+    assert synth_rms_settled(hf_lp) < 0.05
+    let hf_hp: Vec<f64> = synth_sine_buf(8000.0, 0.5)
+    biquad_apply(mut hf_hp, "highpass", 500.0, 0.7071, 44100)
+    assert synth_rms_settled(hf_hp) > 0.6
+    // Resonance lifts the response at the cutoff.
+    let res: Vec<f64> = synth_sine_buf(1000.0, 0.5)
+    biquad_apply(mut res, "lowpass", 1000.0, 12.0, 44100)
+    assert synth_rms_settled(res) > 1.4
+}
+
+test "biquad bandpass notch and peaking hit their centre" {
+    // Bandpass passes its centre at unity, rejects far below.
+    let bp_centre: Vec<f64> = synth_sine_buf(1000.0, 0.5)
+    biquad_apply(mut bp_centre, "bandpass", 1000.0, 2.0, 44100)
+    let centre_rms: f64 = synth_rms_settled(bp_centre)
+    assert centre_rms > 0.6 && centre_rms < 0.8
+    let bp_far: Vec<f64> = synth_sine_buf(100.0, 0.5)
+    biquad_apply(mut bp_far, "bandpass", 1000.0, 2.0, 44100)
+    assert synth_rms_settled(bp_far) < 0.1
+    // Notch removes its centre frequency.
+    let notch: Vec<f64> = synth_sine_buf(1000.0, 0.5)
+    biquad_apply(mut notch, "notch", 1000.0, 4.0, 44100)
+    assert synth_rms_settled(notch) < 0.05
+    // Peaking +12 dB at 1 kHz boosts a 1 kHz sine roughly 4x,
+    // driven sample by sample through biquad_process.
+    let filter = biquad_new("peaking", 1000.0, 1.0, 12.0, 44100)
+    let buf: Vec<f64> = synth_sine_buf(1000.0, 0.5)
+    let i: u64 = 0
+    while i < buf.len() {
+        buf[i] = biquad_process(mut filter, buf[i]) * 0.5
+        i += 1
+    }
+    assert synth_rms_settled(buf) > 1.1
+    biquad_reset(mut filter)
+    assert filter.x1 == 0.0 && filter.y1 == 0.0
+    // Stereo mix path runs and stays bounded.
+    let mix = mix_new(1.0, 44100)
+    add_note(mut mix, 69, 0.0, 0.9, 0.8, .Saw, Adsr {}, 0.0)
+    biquad_mix(mut mix, "lowpass", 800.0, 4.0)
+    assert peak(mix.clone()) > 0.05
+    assert peak(mix) < 1.5
+}
+
+test "flanger sweeps, widens and stays stable" {
+    let mix = mix_new(2.0, 44100)
+    add_note(mut mix, 57, 0.0, 1.9, 0.7, .Saw,
+        Adsr { attack: 0.01, decay: 0.1, sustain: 0.9, release: 0.1 },
+        0.0)
+    let dry_left: Vec<f64> = mix.left.clone()
+    flanger(mut mix, 0.7, 2.0, 0.6, 0.6)
+    let changed: f64 = 0.0
+    let stereo_diff: f64 = 0.0
+    let i: u64 = 0
+    while i < mix.left.len() {
+        changed = changed + std.f64.abs(mix.left[i] - dry_left[i])
+        stereo_diff = stereo_diff
+            + std.f64.abs(mix.left[i] - mix.right[i])
+        i += 1
+    }
+    assert changed > 10.0
+    assert stereo_diff > 1.0
+    // Feedback at 0.6 over two seconds must not blow up.
+    assert peak(mix) < 1.6
+    // Wet 0 is a no-op.
+    let untouched = mix_new(0.5, 44100)
+    add_note(mut untouched, 69, 0.0, 0.4, 0.8, .Sine, Adsr {}, 0.0)
+    let before: Vec<f64> = untouched.left.clone()
+    flanger(mut untouched, 1.0, 2.0, 0.7, 0.0)
+    assert untouched.left[10000] == before[10000]
+}
+
+test "fm synthesis is pitched and index adds harmonics" {
+    let env = Adsr {
+        attack: 0.005, decay: 0.1, sustain: 0.8, release: 0.1,
+    }
+    // Index 0 collapses to the plain carrier sine.
+    let fm_zero = mix_new(1.0, 44100)
+    add_fm(mut fm_zero, 69, 0.0, 0.9, 0.8, 1.0, 0.0,
+        env.clone(), 0.0)
+    let plain = mix_new(1.0, 44100)
+    add_note(mut plain, 69, 0.0, 0.9, 0.8, .Sine, env.clone(), 0.0)
+    let diff: f64 = 0.0
+    let i: u64 = 0
+    while i < fm_zero.left.len() {
+        diff = diff + std.f64.abs(fm_zero.left[i] - plain.left[i])
+        i += 1
+    }
+    assert diff < 0.01
+    // Low index stays pitched at the carrier.
+    let soft = mix_new(1.0, 44100)
+    add_fm(mut soft, 69, 0.0, 0.9, 0.8, 1.0, 0.5, env.clone(), 0.0)
+    let hz: f64 = zero_crossing_hz(soft, 0.1, 0.6)
+    assert hz > 400.0 && hz < 500.0
+    // A bell patch is loud, bounded, and far from a sine: the
+    // inharmonic sidebands move most of the energy.
+    let bell = mix_new(1.5, 44100)
+    add_fm_patch(mut bell, 69, 0.0, 1.4, 0.8, fm_preset("bell"),
+        env.clone(), 0.0)
+    assert peak(bell.clone()) > 0.4
+    assert peak(bell.clone()) < 0.85
+    let bell_diff: f64 = 0.0
+    let j: u64 = 0
+    while j < 44100 {
+        bell_diff = bell_diff
+            + std.f64.abs(bell.left[j] - plain.left[j])
+        j += 1
+    }
+    assert bell_diff > 1000.0
+    // Presets carry their documented ratios.
+    assert fm_preset("bell").ratio > 2.0
+    assert fm_preset("bass").ratio == 0.5
+    assert fm_preset("epiano").feedback > 0.0
+    assert fm_preset("unknown").ratio == 1.0
+}
+
+test "wavetable tables sample morph and play in tune" {
+    let sine: Vec<f64> = wavetable("sine", 2048)
+    assert sine.len() == 2048
+    assert std.f64.abs(wavetable_sample(sine.clone(), 0.25) - 1.0)
+        < 0.01
+    assert std.f64.abs(wavetable_sample(sine.clone(), 0.0)) < 0.01
+    // Phase wraps: 1.25 cycles is the same point as 0.25.
+    assert std.f64.abs(wavetable_sample(sine.clone(), 1.25)
+        - wavetable_sample(sine.clone(), 0.25)) < 0.001
+    // Every table is peak-normalised; RMS orders square > sine
+    // > saw for these shapes.
+    let saw: Vec<f64> = wavetable("saw", 2048)
+    let square: Vec<f64> = wavetable("square", 2048)
+    let saw_peak: f64 = 0.0
+    let saw_sq: f64 = 0.0
+    let square_sq: f64 = 0.0
+    let sine_sq: f64 = 0.0
+    let i: u64 = 0
+    while i < 2048 {
+        if std.f64.abs(saw[i]) > saw_peak {
+            saw_peak = std.f64.abs(saw[i])
+        }
+        saw_sq = saw_sq + saw[i] * saw[i]
+        square_sq = square_sq + square[i] * square[i]
+        sine_sq = sine_sq + sine[i] * sine[i]
+        i += 1
+    }
+    assert std.f64.abs(saw_peak - 1.0) < 0.01
+    assert square_sq > sine_sq && sine_sq > saw_sq
+    // Morph endpoints and midpoint.
+    let at_a: Vec<f64> = wavetable_morph(sine.clone(), square.clone(),
+        0.0)
+    let at_b: Vec<f64> = wavetable_morph(sine.clone(), square.clone(),
+        1.0)
+    let mid: Vec<f64> = wavetable_morph(sine.clone(), square.clone(),
+        0.5)
+    assert std.f64.abs(at_a[512] - sine[512]) < 0.001
+    assert std.f64.abs(at_b[512] - square[512]) < 0.001
+    assert std.f64.abs(mid[512]
+        - (sine[512] + square[512]) / 2.0) < 0.001
+    // A triangle table plays at pitch; a saw table is loud.
+    let env = Adsr {
+        attack: 0.005, decay: 0.1, sustain: 0.9, release: 0.1,
+    }
+    let tri_mix = mix_new(1.0, 44100)
+    add_wavetable(mut tri_mix, 69, 0.0, 0.9, 0.8,
+        wavetable("triangle", 1024), env.clone(), 0.0)
+    assert peak(tri_mix.clone()) > 0.4
+    let hz: f64 = zero_crossing_hz(tri_mix, 0.1, 0.6)
+    assert hz > 400.0 && hz < 500.0
+    // Sweeping sine -> square gets louder as the square takes
+    // over, and stays bounded.
+    let flat = Adsr {
+        attack: 0.01, decay: 0.01, sustain: 1.0, release: 0.05,
+    }
+    let sweep = mix_new(1.2, 44100)
+    add_wavetable_sweep(mut sweep, 69, 0.0, 1.0, 0.8,
+        sine.clone(), square.clone(), flat, 0.0)
+    let early: f64 = window_rms(sweep.clone(), 0.05, 0.25)
+    let late: f64 = window_rms(sweep.clone(), 0.75, 0.95)
+    assert late > early * 1.08
+    assert peak(sweep) < 0.85
+}

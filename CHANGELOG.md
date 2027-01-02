@@ -1,9 +1,25 @@
 # Changelog
 
-## Unreleased
+## v0.1.2 — 2027-01-02
 
-Post-v0.1.0 development. Changes after the v0.1.0 release are
-listed here until the next release is tagged.
+- Upgraded to Blood 0.0.30 (workspace pin; `blood pkg update`
+  unchanged — the Vena v0.4.1 lock already applies). Packages
+  declare version `0.1.2`.
+
+- Biquad filters (`symphony/synth.blood`): RBJ lowpass, highpass,
+  bandpass, notch and peaking designs with resonance Q, per-sample
+  processing, mono-buffer and stereo-mix application.
+- Flanger: short LFO-swept delay with feedback into the delay
+  line and stereo-inverted LFO.
+- FM synthesis: two-operator phase modulation with ratio, decaying
+  modulation index, modulator self-feedback, and bell/epiano/
+  brass/bass presets.
+- Wavetable synthesis: peak-normalised sine/saw/square/triangle/
+  pulse tables, interpolated playback, table morphing and
+  morph-sweep notes.
+- Tests: 30/30 (`BLOOD_NO_VERDICT_CACHE=1 blood test` on Blood
+  0.0.30, executed=30, passed=30, failed=0; `blood check` ok),
+  including five new biquad/flanger/FM/wavetable tests.
 
 ## v0.1.1 — 2027-01-01
 

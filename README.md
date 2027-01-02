@@ -16,7 +16,7 @@ post-release changes under Unreleased.
 ## Quick start
 
 ```sh
-blood test                 # 25/25 tests
+blood test                 # 30/30 tests
 blood run demo.main        # renders demo.wav (18.6s demo song)
 blood run demo.main -- out.wav
 blood run clone.main -- input.wav output.wav   # analyze + resynthesize
@@ -38,8 +38,19 @@ delay and reverb.
 - **Sequencer** — step patterns at any BPM, 16th-note grid:
   `seq_notes(mix, "A4 . C5 . E5 . D5 C5", bpm, ...)` and
   `seq_drums(mix, "x . . . x . . .", bpm, ..., "kick", ...)`
-- **Filters** — one-pole lowpass/highpass
-- **Effects** — feedback delay, Schroeder-style multi-tap reverb
+- **Filters** — one-pole lowpass/highpass, plus RBJ biquads
+  (`biquad_new`/`biquad_process`/`biquad_apply`/`biquad_mix`:
+  lowpass/highpass/bandpass/notch/peaking with resonance Q)
+- **FM synthesis** — two-operator phase modulation
+  (`add_fm`, `add_fm_patch`, presets bell/epiano/brass/bass):
+  ratio, decaying modulation index, modulator self-feedback
+- **Wavetable synthesis** — single-cycle tables
+  (`wavetable`: sine/saw/square/triangle/pulse, peak-normalised),
+  interpolated playback (`add_wavetable`) and morph sweeps
+  between two tables over a note (`add_wavetable_sweep`)
+- **Effects** — feedback delay, Schroeder-style multi-tap reverb,
+  chorus, and a feedback flanger (`flanger`: sub-10 ms swept
+  delay, stereo-inverted LFO)
 - **Mixing** — stereo pan per voice, peak detection, normalize to
   -0.3 dBFS so renders never clip
 - **Output** — 16-bit stereo PCM WAV at any sample rate
@@ -129,7 +140,7 @@ pub fn main() fails { std.sys.IoError } {
 ## Layout
 
 ```
-workspace.blood     Blood 0.0.29 workspace
+workspace.blood     Blood 0.0.30 workspace
 symphony/           the synthesis library (namespace symphony)
   lib.blood         oscillators, ADSR, drums, filters, effects,
                     sequencer, WAV renderer
@@ -143,6 +154,8 @@ symphony/           the synthesis library (namespace symphony)
   midi_tests.blood  MIDI roundtrip/running-status tests
   instruments.blood piano, guitar, bass synth, chorus
   instruments_tests.blood instrument decay/pitch/chorus tests
+  synth.blood       biquad filters, flanger, FM, wavetable
+  synth_tests.blood filter/flanger/FM/wavetable tests
 demo/               demo song CLI (namespace demo)
 clone/              clone CLI (namespace clone)
 symphony-asr/       speech-to-text library (namespace ta);
@@ -176,8 +189,6 @@ web/                live web upload page + voice-music API
 
 ## Roadmap
 
-- FM synthesis and wavetable oscillators
-- Biquad filters with resonance, flanger
 - Live playback via FFI audio backend
 - Piano-roll web studio (browser editor, Blood renders)
 
